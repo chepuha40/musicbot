@@ -33,3 +33,6 @@ Thumbs.db
 
 # Рантайм-кэш, генерируется сам
 data/resolved.json
+
+# Скачанный бинарник yt-dlp
+bin/

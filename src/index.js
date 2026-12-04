@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { Client, Events, GatewayIntentBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, searchTrackDetailed, trackFromUrl, videoId } from './ytdlp.js';
+import { cacheStats, searchTrackDetailed, trackFromUrl, videoId, ytDlpInfo } from './ytdlp.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -161,6 +161,13 @@ client.once(Events.ClientReady, async (c) => {
   console.log(`Бот в сети: ${c.user.tag}`);
   console.log(`Триггер: "включи ${ALIAS}", алиас: ${ALIAS}, канал истории: ${MUSIC_CHANNEL_ID || 'нет'}`);
   console.log(`Кэш: ${JSON.stringify(cacheStats())}`);
+  const bin = await ytDlpInfo();
+  console.log(
+    bin.path
+      ? `yt-dlp: ${bin.version} (${bin.source}: ${bin.path})`
+      : 'yt-dlp: НЕ НАЙДЕН, поиск и скачивание не будут работать',
+  );
+  if (!bin.path) console.error('Поставь yt-dlp на хост или задай YTDLP_PATH в окружении.');
 
   if (!aliasTracks().length && MUSIC_CHANNEL_ID) {
     const guild = c.guilds.cache.first();

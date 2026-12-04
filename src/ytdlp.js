@@ -2,7 +2,127 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
+const BUNDLED_DIR = path.resolve(process.env.YTDLP_DIR || 'bin');
+const YTDLP_RELEASE_URL =
+  process.platform === 'win32'
+    ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+    : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+
+const binaryName = () => (process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+
+let binaryPromise = null;
+let binaryInfo = { path: null, version: null, source: null };
+
+function probeBinary(cmd, args = ['--version']) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(cmd, args, { windowsHide: true });
+    } catch {
+      resolve(null);
+      return;
+    }
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(null);
+    }, 8000);
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (d) => { out += d; });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => {
+      const version = out.trim().split(/\r?\n/)[0] || null;
+      finish(code === 0 && version ? version : null);
+    });
+  });
+}
+
+async function downloadBinary(dest) {
+  try {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+  } catch {}
+  const res = await fetch(YTDLP_RELEASE_URL, { redirect: 'follow' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 1_000_000) throw new Error(`подозрительно маленький файл (${buf.length} байт)`);
+  fs.writeFileSync(dest, buf);
+  if (process.platform !== 'win32') fs.chmodSync(dest, 0o755);
+  return dest;
+}
+
+// Ищем yt-dlp: env -> bin/ -> PATH -> скачивание бинарника в bin/.
+// Кэшируем результат, чтобы не проверять на каждый трек.
+export function resolveYtDlp(force = false) {
+  if (binaryPromise && !force) return binaryPromise;
+  binaryPromise = (async () => {
+    const attempts = [];
+
+    const fromEnv = process.env.YTDLP_PATH;
+    if (fromEnv) {
+      if (fs.existsSync(fromEnv)) {
+        const version = await probeBinary(fromEnv);
+        if (version) {
+          binaryInfo = { path: fromEnv, version, source: 'YTDLP_PATH' };
+          return binaryInfo;
+        }
+        attempts.push(`${fromEnv} не запускается`);
+      } else {
+        attempts.push(`YTDLP_PATH=${fromEnv} не существует`);
+      }
+    }
+
+    const local = path.join(BUNDLED_DIR, binaryName());
+    if (fs.existsSync(local)) {
+      const version = await probeBinary(local);
+      if (version) {
+        binaryInfo = { path: local, version, source: 'bin/' };
+        return binaryInfo;
+      }
+      attempts.push(`${local} не запускается`);
+    }
+
+    const fromPath = await probeBinary(binaryName());
+    if (fromPath) {
+      binaryInfo = { path: binaryName(), version: fromPath, source: 'PATH' };
+      return binaryInfo;
+    }
+    attempts.push('в PATH нет yt-dlp');
+
+    if (process.env.YTDLP_DOWNLOAD !== '0') {
+      try {
+        console.log(`[ytdlp] скачиваю бинарник в ${local}...`);
+        await downloadBinary(local);
+        const version = await probeBinary(local);
+        if (version) {
+          binaryInfo = { path: local, version, source: 'скачан' };
+          console.log(`[ytdlp] скачал ${version} в ${local}`);
+          return binaryInfo;
+        }
+        attempts.push('скачанный файл не запускается');
+      } catch (e) {
+        attempts.push(`скачать не вышло: ${e?.message || e}`);
+      }
+    }
+
+    console.error(`[ytdlp] yt-dlp не найден: ${attempts.join('; ')}`);
+    console.error('[ytdlp] поставь yt-dlp на хост (pip install -U yt-dlp или в /usr/local/bin) либо задай YTDLP_PATH');
+    binaryInfo = { path: null, version: null, source: null };
+    return binaryInfo;
+  })();
+
+  return binaryPromise;
+}
+
+export async function ytDlpInfo() {
+  return resolveYtDlp();
+}
 export const CACHE_DIR = path.resolve(process.env.CACHE_DIR || 'data/cache');
 
 const UA = '--user-agent';
@@ -38,6 +158,7 @@ function isBotCheck(text) {
 // Короткая понятная причина вместо сырого stderr. Полный текст всегда идёт в console.error.
 export function classifyYtDlpError(text, code) {
   const s = String(text || '');
+  if (/YTDLP_MISSING/.test(s)) return 'yt-dlp не установлен на хосте';
   if (isAgeRestricted(s)) return 'возрастной фильтр YouTube, нужны cookies';
   if (isBotCheck(s)) return "YouTube просит подтвердить, что не бот: нужны cookies (YTDLP_COOKIES)";
   if (/http error 429|too many requests/i.test(s)) return 'YouTube временно режет запросы (429)';
@@ -91,11 +212,15 @@ function extraArgs() {
 
 const clientArgs = (client) => (client ? ['--extractor-args', `youtube:player_client=${client}`] : []);
 
-export function run(args, { timeout = DOWNLOAD_TIMEOUT_MS } = {}) {
+export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS } = {}) {
+  const bin = await resolveYtDlp();
+  if (!bin.path) {
+    return { code: -2, out: '', err: 'YTDLP_MISSING: yt-dlp не установлен на хосте', timedOut: false };
+  }
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(YTDLP, args, { windowsHide: true });
+      child = spawn(bin.path, args, { windowsHide: true });
     } catch (e) {
       resolve({ code: -1, out: '', err: String(e), timedOut: false });
       return;
