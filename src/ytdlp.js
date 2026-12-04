@@ -17,6 +17,12 @@ const CLIENT_COOLDOWN_MS = Number(process.env.YTDLP_CLIENT_COOLDOWN_MS || 120000
 
 const inFlight = new Map();
 const clientCooldownUntil = new Map();
+let lastSearchError = null;
+
+// Почему последний поиск вернул пусто: null — реально ничего не нашлось.
+export function lastSearchReason() {
+  return lastSearchError;
+}
 
 const short = (s) => String(s || '').trim().split(/\r?\n/).slice(-2).join(' | ').slice(0, 300);
 
@@ -148,6 +154,7 @@ function candidateClients() {
 }
 
 export async function searchCandidates(query, { limit = 3 } = {}) {
+  lastSearchError = null;
   const direct = videoId(query);
   if (direct) {
     const t = await trackFromUrl(`https://www.youtube.com/watch?v=${direct}`);
@@ -181,6 +188,7 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
       if (/unable to resolve host|proxy|403|429|requested format is not available/i.test(err)) {
         markClientCooldown(client, `ошибка поиска (${code})`);
       }
+      if (isBotCheck(err)) markClientCooldown(client, 'проверка на бота при поиске');
       continue;
     }
 
@@ -201,12 +209,19 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
   }
 
   console.error(`[search "${query}"] не нашёл (${lastReason})`);
+  lastSearchError = lastReason;
   return [];
 }
 
 export async function searchTrack(query) {
+  const { track } = await searchTrackDetailed(query);
+  return track;
+}
+
+export async function searchTrackDetailed(query) {
   const list = await searchCandidates(query, { limit: 1 });
-  return list[0] || null;
+  if (list[0]) return { track: list[0], reason: null };
+  return { track: null, reason: lastSearchError };
 }
 
 export async function trackFromUrl(url) {

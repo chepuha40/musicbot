@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { Client, Events, GatewayIntentBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, searchTrack, trackFromUrl, videoId } from './ytdlp.js';
+import { cacheStats, searchTrackDetailed, trackFromUrl, videoId } from './ytdlp.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -112,9 +112,22 @@ async function playFlow({ guild, member, channel, query, respond }) {
 
   if (!tracks.length) {
     const q = query || ALIAS;
-    const found = videoId(q) ? await trackFromUrl(q) : await searchTrack(q);
+    let found = null;
+    let failReason = null;
+    if (videoId(q)) {
+      found = await trackFromUrl(q);
+      if (!found) failReason = 'YouTube не отдал это видео';
+    } else {
+      const res = await searchTrackDetailed(q);
+      found = res.track;
+      failReason = res.reason;
+    }
     if (!found) {
-      await respond(`Не нашёл ничего по запросу «${q}».`);
+      await respond(
+        failReason
+          ? `Поиск «${q}» не сработал: ${failReason}.`
+          : `Не нашёл ничего по запросу «${q}».`,
+      );
       return;
     }
     tracks = [found];

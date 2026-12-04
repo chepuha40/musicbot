@@ -30,3 +30,6 @@ scripts/tmp-*
 # Системный мусор
 .DS_Store
 Thumbs.db
+
+# Рантайм-кэш, генерируется сам
+data/resolved.json
