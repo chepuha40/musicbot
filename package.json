@@ -1,0 +1,22 @@
+{
+  "name": "discord-music",
+  "version": "1.0.0",
+  "description": "Discord music bot: plays cached mp3, builds playlist from the music channel history",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node --check src/index.js && node --check src/player.js && node --check src/ytdlp.js && node --check src/history.js",
+    "selftest": "node scripts/selftest.js",
+    "postinstall": "node scripts/postinstall.js"
+  },
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2",
+    "@noble/ciphers": "^1.2.1",
+    "@snazzah/davey": "^0.2.0",
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5",
+    "ffmpeg-static": "^5.2.0",
+    "opusscript": "^0.1.1"
+  }
+}

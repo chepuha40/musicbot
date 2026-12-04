@@ -1,0 +1,432 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import ffmpegPath from 'ffmpeg-static';
+import {
+  AudioPlayerStatus,
+  NoSubscriberBehavior,
+  VoiceConnectionStatus,
+  createAudioPlayer,
+  createAudioResource,
+  entersState,
+  joinVoiceChannel,
+} from '@discordjs/voice';
+import { ensureTrackWithReason, searchCandidates } from './ytdlp.js';
+import { coreKey, norm, trackDedupKey } from './history.js';
+
+if (ffmpegPath) process.env.FFMPEG_PATH = ffmpegPath;
+
+const DATA_DIR = path.resolve('data');
+const RESOLVED_FILE = path.join(DATA_DIR, 'resolved.json');
+
+const VOLUME = Math.min(1, Math.max(0.05, Number(process.env.VOLUME || 0.8)));
+const IDLE_LEAVE_MS = Number(process.env.IDLE_LEAVE_MIN || 5) * 60_000;
+const MAX_ATTEMPTS_PER_TRACK = 3;
+
+// Причина для чата: без переводов строк, ссылок и прочего мусора из stderr.
+function brief(text) {
+  const s = String(text || '').replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+  if (!s) return 'неизвестная причина';
+  return s.length > 160 ? `${s.slice(0, 157)}...` : s;
+}
+
+function readResolved() {
+  try {
+    return JSON.parse(fs.readFileSync(RESOLVED_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeResolved(data) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(RESOLVED_FILE, JSON.stringify(data, null, 2), 'utf8');
+  } catch {}
+}
+
+function titleCacheKey(title) {
+  return coreKey(title) || norm(title);
+}
+
+function getCachedId(title) {
+  const key = titleCacheKey(title);
+  if (!key) return null;
+  const cache = readResolved();
+  return cache[key] || null;
+}
+
+function setCachedId(title, id) {
+  const key = titleCacheKey(title);
+  if (!key || !id) return;
+  const cache = readResolved();
+  cache[key] = id;
+  writeResolved(cache);
+}
+
+function removeCachedId(title) {
+  const key = titleCacheKey(title);
+  if (!key) return;
+  const cache = readResolved();
+  if (cache[key]) {
+    delete cache[key];
+    writeResolved(cache);
+  }
+}
+
+async function waitForTrackFinish(player, state) {
+  if (player.state.status === AudioPlayerStatus.Idle) {
+    await new Promise((r) => setTimeout(r, 150));
+    if (player.state.status === AudioPlayerStatus.Idle) return;
+  }
+
+  await new Promise((resolve) => {
+    let done = false;
+    let sawPlaying = player.state.status === AudioPlayerStatus.Playing;
+
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      clearInterval(poll);
+      player.off(AudioPlayerStatus.Playing, onPlaying);
+      player.off(AudioPlayerStatus.Idle, onIdle);
+      player.off('error', onError);
+      resolve();
+    };
+
+    const onPlaying = () => {
+      sawPlaying = true;
+    };
+
+    const onIdle = () => {
+      if (sawPlaying || state.skipRequested || !state.connection) {
+        cleanup();
+      }
+    };
+
+    const onError = (err) => {
+      console.error('[player] ошибка аудиопотока:', err?.message || err);
+      cleanup();
+    };
+
+    const poll = setInterval(() => {
+      if (state.skipRequested || !state.connection) {
+        cleanup();
+        return;
+      }
+      if (sawPlaying && player.state.status === AudioPlayerStatus.Idle) {
+        cleanup();
+      }
+    }, 500);
+    poll.unref?.();
+
+    player.on(AudioPlayerStatus.Playing, onPlaying);
+    player.on(AudioPlayerStatus.Idle, onIdle);
+    player.on('error', onError);
+  });
+}
+
+export class MusicManager {
+  constructor() {
+    this.states = new Map();
+  }
+
+  state(guildId) {
+    let s = this.states.get(guildId);
+    if (!s) {
+      const player = createAudioPlayer({
+        behaviors: { noSubscriber: NoSubscriberBehavior.Pause },
+      });
+      s = {
+        queue: [],
+        seenKeys: new Set(),
+        current: null,
+        channel: null,
+        connection: null,
+        player,
+        loop: false,
+        skipRequested: false,
+        idleTimer: null,
+      };
+      player.on('error', (e) => {
+        console.error('[audioPlayer error]', e?.message || e);
+      });
+      this.states.set(guildId, s);
+    }
+    return s;
+  }
+
+  async join(guild, voiceChannel, textChannel) {
+    const s = this.state(guild.id);
+    if (textChannel) s.channel = textChannel;
+
+    if (s.connection && s.connection.joinConfig.channelId !== voiceChannel.id) {
+      try { s.connection.destroy(); } catch {}
+      s.connection = null;
+    }
+
+    if (!s.connection) {
+      s.connection = joinVoiceChannel({
+        channelId: voiceChannel.id,
+        guildId: guild.id,
+        adapterCreator: guild.voiceAdapterCreator,
+        selfDeaf: true,
+      });
+      s.connection.subscribe(s.player);
+
+      s.connection.on('error', (err) => {
+        console.error('[voice error]', err?.message || err);
+        try { s.connection?.destroy(); } catch {}
+        s.connection = null;
+      });
+
+      s.connection.on('stateChange', (_, next) => {
+        if (next.status === VoiceConnectionStatus.Disconnected) {
+          Promise.race([
+            entersState(s.connection, VoiceConnectionStatus.Signalling, 5_000),
+            entersState(s.connection, VoiceConnectionStatus.Connecting, 5_000),
+          ]).catch(() => {
+            try { s.connection?.destroy(); } catch {}
+            s.connection = null;
+          });
+        } else if (next.status === VoiceConnectionStatus.Destroyed) {
+          s.connection = null;
+        }
+      });
+
+      try {
+        await entersState(s.connection, VoiceConnectionStatus.Ready, 15_000);
+      } catch {
+        console.error('[voice] не дождался Ready за 15с, пробую продолжить');
+      }
+    }
+
+    if (s.idleTimer) {
+      clearTimeout(s.idleTimer);
+      s.idleTimer = null;
+    }
+    return s;
+  }
+
+  async play(guild, voiceChannel, textChannel, tracks) {
+    const s = await this.join(guild, voiceChannel, textChannel);
+    let added = 0;
+
+    for (const raw of tracks || []) {
+      if (!raw) continue;
+      const key = trackDedupKey(raw);
+      if (key && s.seenKeys.has(key)) continue;
+      if (key) s.seenKeys.add(key);
+      s.queue.push({ id: raw.id || '', title: raw.title || '' });
+      added += 1;
+    }
+
+    if (!added && !s.current && !s.queue.length) {
+      await this.say(s, 'ℹ Новых треков для добавления не нашлось (все уже в очереди или сыграны).');
+      return;
+    }
+
+    if (!s.loop) this.start(s);
+  }
+
+  start(s) {
+    if (s.loop) return;
+    s.loop = true;
+    this.cycle(s)
+      .catch((e) => console.error('[cycle]', e))
+      .finally(() => {
+        s.loop = false;
+        s.current = null;
+        this.scheduleLeave(s);
+      });
+  }
+
+  async prepareTrack(s, track) {
+    const triedIds = new Set();
+    const label = track.title || track.id || 'без названия';
+    let attempts = 0;
+    let lastReason = 'не удалось подготовить трек';
+
+    const initialId = track.id || getCachedId(track.title);
+    if (initialId) {
+      attempts += 1;
+      triedIds.add(initialId);
+      const res = await ensureTrackWithReason({ id: initialId, title: track.title });
+      if (res.file) {
+        track.id = initialId;
+        if (track.title) setCachedId(track.title, initialId);
+        return { file: res.file, reason: null };
+      }
+      lastReason = res.reason || 'ошибка скачивания';
+      if (!track.id) removeCachedId(track.title);
+    }
+
+    if (s.skipRequested || !s.connection) {
+      return { file: null, reason: 'пропущено' };
+    }
+
+    if (attempts < MAX_ATTEMPTS_PER_TRACK && track.title) {
+      const candidates = await searchCandidates(track.title, { limit: 3 });
+      for (const cand of candidates) {
+        if (s.skipRequested || !s.connection) return { file: null, reason: 'пропущено' };
+        if (attempts >= MAX_ATTEMPTS_PER_TRACK) break;
+        if (!cand?.id || triedIds.has(cand.id)) continue;
+
+        attempts += 1;
+        triedIds.add(cand.id);
+        const res = await ensureTrackWithReason({
+          id: cand.id,
+          title: track.title || cand.title,
+        });
+        if (res.file) {
+          track.id = cand.id;
+          if (!track.title && cand.title) track.title = cand.title;
+          if (track.title) setCachedId(track.title, cand.id);
+          return { file: res.file, reason: null };
+        }
+        lastReason = res.reason || 'ошибка скачивания';
+      }
+    }
+
+    if (attempts < MAX_ATTEMPTS_PER_TRACK && track.title) {
+      const base = coreKey(track.title) || track.title;
+      const lyricsQuery = `${base} lyrics`.trim();
+      const altCandidates = await searchCandidates(lyricsQuery, { limit: 2 });
+      for (const cand of altCandidates) {
+        if (s.skipRequested || !s.connection) return { file: null, reason: 'пропущено' };
+        if (attempts >= MAX_ATTEMPTS_PER_TRACK) break;
+        if (!cand?.id || triedIds.has(cand.id)) continue;
+
+        attempts += 1;
+        triedIds.add(cand.id);
+        const res = await ensureTrackWithReason({
+          id: cand.id,
+          title: track.title || cand.title,
+        });
+        if (res.file) {
+          track.id = cand.id;
+          if (track.title) setCachedId(track.title, cand.id);
+          return { file: res.file, reason: null };
+        }
+        lastReason = res.reason || 'ошибка скачивания';
+      }
+    }
+
+    console.warn(`[track skip] "${label}" — попыток: ${attempts}/${MAX_ATTEMPTS_PER_TRACK}, причина: ${lastReason}`);
+    return { file: null, reason: lastReason };
+  }
+
+  async cycle(s) {
+    while (s.queue.length) {
+      if (s.skipRequested) {
+        s.skipRequested = false;
+        continue;
+      }
+      if (!s.connection) break;
+
+      const track = s.queue.shift();
+      const { file, reason } = await this.prepareTrack(s, track);
+
+      if (s.skipRequested) {
+        s.skipRequested = false;
+        continue;
+      }
+      if (!s.connection) break;
+
+      if (!file) {
+        await this.say(
+          s,
+          `⏭ Скипнул **${track.title || track.id}**: ${brief(reason)}. В очереди ещё ${s.queue.length}.`,
+        );
+        continue;
+      }
+
+      s.current = track;
+      let resource;
+      try {
+        resource = createAudioResource(file, { inlineVolume: true });
+        resource.volume?.setVolume(VOLUME);
+      } catch (e) {
+        s.current = null;
+        await this.say(
+          s,
+          `⏭ Скипнул **${track.title || track.id}**: ошибка создания аудиоресурса (${brief(e?.message || e)}). В очереди ещё ${s.queue.length}.`,
+        );
+        continue;
+      }
+
+      s.player.play(resource);
+      await this.say(
+        s,
+        `▶ Сейчас играет: **${track.title || track.id}** | В очереди осталось: **${s.queue.length}**`,
+      );
+
+      await waitForTrackFinish(s.player, s);
+      s.current = null;
+    }
+
+    s.current = null;
+    s.seenKeys.clear();
+    if (s.connection) {
+      await this.say(s, '⏹ Очередь закончилась.');
+    }
+  }
+
+  async say(s, text) {
+    try {
+      if (s.channel?.isTextBased()) await s.channel.send(text);
+    } catch {}
+  }
+
+  skip(guildId) {
+    const s = this.states.get(guildId);
+    if (!s) return false;
+    s.skipRequested = true;
+    if (s.player.state.status !== AudioPlayerStatus.Idle) {
+      s.player.stop(true);
+    }
+    return true;
+  }
+
+  stop(guildId) {
+    const s = this.states.get(guildId);
+    if (!s) return false;
+    s.queue.length = 0;
+    s.seenKeys.clear();
+    s.current = null;
+    s.skipRequested = false;
+    try { s.player.stop(true); } catch {}
+    try { s.connection?.destroy(); } catch {}
+    s.connection = null;
+    this.scheduleLeave(s, 0);
+    return true;
+  }
+
+  describeQueue(guildId) {
+    const s = this.states.get(guildId);
+    if (!s || (!s.current && !s.queue.length)) return 'Очередь пустая.';
+    const parts = [];
+    if (s.current) {
+      parts.push(`▶ Сейчас играет: **${s.current.title || s.current.id}**`);
+    }
+    parts.push(`В очереди: **${s.queue.length}**`);
+    s.queue.slice(0, 10).forEach((t, i) => parts.push(`${i + 1}. ${t.title || t.id}`));
+    if (s.queue.length > 10) parts.push(`…и ещё ${s.queue.length - 10}`);
+    return parts.join('\n');
+  }
+
+  scheduleLeave(s, ms = IDLE_LEAVE_MS) {
+    if (s.idleTimer) clearTimeout(s.idleTimer);
+    if (ms <= 0) {
+      try { s.connection?.destroy(); } catch {}
+      s.connection = null;
+      return;
+    }
+    s.idleTimer = setTimeout(() => {
+      if (s.loop || s.current) return;
+      try { s.connection?.destroy(); } catch {}
+      s.connection = null;
+      this.say(s, 'Тишина, вышел из канала.');
+    }, ms);
+    s.idleTimer.unref?.();
+  }
+}

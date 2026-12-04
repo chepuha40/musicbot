@@ -1,0 +1,32 @@
+# Секреты и окружение
+.env
+.env.*
+!.env.example
+cookies.txt
+*.cookies
+
+# Зависимости
+node_modules/
+
+# Кэш, логи и бэкапы
+data/cache/
+data/*.log
+*.log
+.bak/
+
+# Временные файлы и архивы
+scripts/tmp-*
+*.tmp
+*.temp
+*.bak
+*.swp
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Системный мусор
+.DS_Store
+Thumbs.db

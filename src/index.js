@@ -1,0 +1,282 @@
+import 'dotenv/config';
+import { Client, Events, GatewayIntentBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { MusicManager } from './player.js';
+import { collectPlaylist, loadPlaylists } from './history.js';
+import { cacheStats, searchTrack, trackFromUrl, videoId } from './ytdlp.js';
+
+const TOKEN = process.env.DISCORD_TOKEN;
+if (!TOKEN) {
+  console.error('Нет DISCORD_TOKEN в .env — скопируй .env.example в .env и вставь токен.');
+  process.exit(1);
+}
+
+const ALIAS = (process.env.PLAYLIST_ALIAS || 'вайперы').toLowerCase();
+const MUSIC_CHANNEL_ID = process.env.MUSIC_CHANNEL_ID || '';
+const HISTORY_LIMIT = Number(process.env.HISTORY_LIMIT || 1000);
+const PLAYLIST_SIZE = Number(process.env.PLAYLIST_SIZE || 25);
+const GUILD_ID = process.env.GUILD_ID || '';
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildVoiceStates,
+  ],
+});
+
+const music = new MusicManager();
+
+const norm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е');
+const stem = (s) => norm(s).replace(/[^a-zа-я0-9]/g, '').slice(0, 6);
+const ALIAS_STEM = stem(ALIAS);
+
+function aliasTracks() {
+  const list = loadPlaylists()[ALIAS] || [];
+  return list.map((t) => ({ id: t.id, title: t.title || '' }));
+}
+
+async function buildFromHistory(guild) {
+  if (!MUSIC_CHANNEL_ID) return { error: 'не задан MUSIC_CHANNEL_ID в .env' };
+  return collectPlaylist(guild, MUSIC_CHANNEL_ID, { alias: ALIAS, limit: HISTORY_LIMIT, size: PLAYLIST_SIZE });
+}
+
+function helpText() {
+  const count = aliasTracks().length;
+  return [
+    `**Команды бота** · плейлист: **${ALIAS}** (${count} треков)`,
+    '',
+    '**Музыка**',
+    '`включи` — зайти в твой войс и играть',
+    `\`включи ${ALIAS}\` — играть плейлист «${ALIAS}»`,
+    '`включи <трек>` или `включи <ссылка>` — играть конкретное',
+    '`скип` / `дальше` — следующий трек',
+    '`стоп` / `выйди` / `выключи` — остановить и выйти',
+    '`очередь` — что играет и что дальше',
+    '',
+    '**Плейлист**',
+    '`собери` / `обнови` — пересобрать из истории канала',
+    '',
+    '**Разное**',
+    '`команды` / `помощь` / `help` — этот список',
+    '`айди` — ID сервера и канала',
+    '',
+    `Слэши: ${commands.map((c) => `/${c.name}`).join(' ')}`,
+  ].join('\n');
+}
+
+function cleanQuery(q) {
+  return String(q || '')
+    .trim()
+    .replace(/^(?:нам|пожалуйста|плиз|плз|давай|ка|ну)\s+/i, '')
+    .replace(/\s+пожалуйста$/i, '')
+    .trim();
+}
+
+function isAliasQuery(query) {
+  return norm(query).split(/\s+/).some((w) => {
+    const s = stem(w);
+    return s.length >= 4 && s === ALIAS_STEM;
+  });
+}
+
+function say(channel, text) {
+  return channel?.send?.(text).catch(() => {});
+}
+
+async function playFlow({ guild, member, channel, query, respond }) {
+  const vc = member?.voice?.channel;
+  if (!vc) {
+    await respond('Зайди сначала в голосовой канал, я подрублюсь к тебе.');
+    return;
+  }
+
+  let tracks = [];
+  let note = '';
+
+  if (isAliasQuery(query)) {
+    tracks = aliasTracks();
+    if (!tracks.length) {
+      if (MUSIC_CHANNEL_ID) {
+        await respond(`Плейлист «${ALIAS}» пустой, читаю историю канала...`);
+        const res = await buildFromHistory(guild);
+        if (res.error) {
+          note = `Историю собрать не вышло (${res.error}). Ищу по слову.`;
+        } else {
+          tracks = aliasTracks();
+          note = `Собрал «${ALIAS}» из истории канала: ${tracks.length} треков.`;
+        }
+      }
+    }
+  }
+
+  if (!tracks.length) {
+    const q = query || ALIAS;
+    const found = videoId(q) ? await trackFromUrl(q) : await searchTrack(q);
+    if (!found) {
+      await respond(`Не нашёл ничего по запросу «${q}».`);
+      return;
+    }
+    tracks = [found];
+  }
+
+  const head = tracks.slice(0, 3).map((t) => `• ${t.title || t.id}`).join('\n');
+  await respond(
+    [
+      note,
+      `Врубаю в **${vc.name}**: ${tracks.length} трек(ов)`,
+      head,
+      tracks.length > 3 ? `…и ещё ${tracks.length - 3}` : '',
+    ].filter(Boolean).join('\n'),
+  );
+
+  await music.play(guild, vc, channel, tracks);
+}
+
+async function collectFlow(guild, channel) {
+  if (!MUSIC_CHANNEL_ID) {
+    return say(channel, 'Не задан MUSIC_CHANNEL_ID в .env — не знаю, какой канал с музыкой читать.');
+  }
+  await say(channel, 'Читаю историю канала, это может занять минуту...');
+  const res = await buildFromHistory(guild);
+  if (res.error) return say(channel, `Не получилось: ${res.error}`);
+  const list = res.top.slice(0, 10).map((t, i) => `${i + 1}. ${t.title || t.id} (${t.count}×)`).join('\n');
+  return say(channel, `Готово. Плейлист «${ALIAS}»: ${res.top.length} треков из #${res.channel}.\n${list}`);
+}
+
+client.once(Events.ClientReady, async (c) => {
+  console.log(`Бот в сети: ${c.user.tag}`);
+  console.log(`Триггер: "включи ${ALIAS}", алиас: ${ALIAS}, канал истории: ${MUSIC_CHANNEL_ID || 'нет'}`);
+  console.log(`Кэш: ${JSON.stringify(cacheStats())}`);
+
+  if (!aliasTracks().length && MUSIC_CHANNEL_ID) {
+    const guild = c.guilds.cache.first();
+    if (guild) {
+      console.log('Плейлист пустой, собираю из истории...');
+      const res = await buildFromHistory(guild).catch((e) => ({ error: e.message }));
+      console.log(res.error ? `Автосбор не удался: ${res.error}` : `Автосбор: ${res.top?.length || 0} треков`);
+    }
+  }
+});
+
+client.on(Events.MessageCreate, async (msg) => {
+  if (!msg.guild || msg.author.bot || !msg.content) return;
+  const low = norm(msg.content).trim();
+  const respond = (text) => say(msg.channel, text);
+
+  if (/^(?:[!/])?(?:скип|next|дальше)$/.test(low)) {
+    if (music.skip(msg.guild.id)) await msg.react('⏭️').catch(() => {});
+    return;
+  }
+  if (/^(?:[!/])?(?:стоп|stop|leave|выйди|выключи)$/.test(low)) {
+    music.stop(msg.guild.id);
+    return respond('Вышел из канала.');
+  }
+  if (/^(?:[!/])?(?:очередь|queue)$/.test(low)) {
+    return respond(music.describeQueue(msg.guild.id));
+  }
+  if (/^(?:[!/])?(?:команды|команда|помощь|помоги|help|\?)$/.test(low)) {
+    return respond(helpText());
+  }
+  if (/^(?:[!/])?(?:айди|id)$/.test(low)) {
+    return respond(`Guild ID: \`${msg.guild.id}\`\nChannel ID: \`${msg.channel.id}\``);
+  }
+  if (/^(?:[!/])?(?:собери|собрать|обнови)$/.test(low)) {
+    return collectFlow(msg.guild, msg.channel);
+  }
+
+  let query = null;
+  const m = low.match(/^(?:[!/])?(?:включи|вкл|играй|сыграй|play)(?:\s+(.*))?$/);
+  if (m) query = cleanQuery(m[1] || '');
+  if (query === null) {
+    const m2 = low.match(/(?:^|\s)включи(?:\s+(.*))?$/);
+    if (m2) query = cleanQuery(m2[1] || '');
+  }
+  if (query === null) return;
+
+  if (!query) query = ALIAS;
+  await playFlow({
+    guild: msg.guild,
+    member: msg.member,
+    channel: msg.channel,
+    query,
+    respond,
+  });
+});
+
+// ==== слэш-команды ====
+const commands = [
+  new SlashCommandBuilder()
+    .setName('включи')
+    .setDescription('Включить музыку в твоём голосовом канале')
+    .addStringOption((o) =>
+      o.setName('что').setDescription(`Трек, ссылка или плейлист (например: ${ALIAS})`).setRequired(false)),
+  new SlashCommandBuilder().setName('скип').setDescription('Следующий трек'),
+  new SlashCommandBuilder().setName('стоп').setDescription('Остановить и выйти из канала'),
+  new SlashCommandBuilder().setName('очередь').setDescription('Что играет и что дальше'),
+  new SlashCommandBuilder().setName('собрать').setDescription('Пересобрать плейлист из истории канала с музыкой'),
+  new SlashCommandBuilder().setName('команды').setDescription('Список всех команд бота и текущий плейлист'),
+].map((c) => c.toJSON());
+
+client.on(Events.InteractionCreate, async (i) => {
+  if (!i.isChatInputCommand() || !i.inGuild()) return;
+  const respond = (text) => i.followUp({ content: text, ephemeral: false }).catch(() => {});
+  try {
+    await i.deferReply();
+    await i.editReply('Погнали.');
+    if (i.commandName === 'включи') {
+      const query = i.options.getString('что') || ALIAS;
+      await playFlow({
+        guild: i.guild,
+        member: i.member,
+        channel: i.channel,
+        query,
+        respond: (text) => i.editReply(text).catch(() => {}),
+      });
+    } else if (i.commandName === 'скип') {
+      music.skip(i.guild.id);
+      await i.editReply('⏭️');
+    } else if (i.commandName === 'стоп') {
+      music.stop(i.guild.id);
+      await i.editReply('Вышел из канала.');
+    } else if (i.commandName === 'очередь') {
+      await i.editReply(music.describeQueue(i.guild.id));
+    } else if (i.commandName === 'команды') {
+      await i.editReply(helpText());
+    } else if (i.commandName === 'собрать') {
+      await i.editReply('Читаю историю канала...');
+      const res = await buildFromHistory(i.guild);
+      await i.editReply(res.error ? `Не получилось: ${res.error}` : `Собрал «${ALIAS}»: ${res.top.length} треков.`);
+    }
+  } catch (e) {
+    console.error('[interaction]', e);
+    i.editReply('Что-то сломалось: ' + (e?.message || e)).catch(() => {});
+  }
+});
+
+async function registerCommands() {
+  const rest = new REST({ version: '10' }).setToken(TOKEN);
+  const body = commands;
+  if (GUILD_ID) {
+    await rest.put(Routes.applicationGuildCommands(client.user.id, GUILD_ID), { body });
+    console.log(`Слэш-команды зарегистрированы на сервере ${GUILD_ID}`);
+  } else {
+    await rest.put(Routes.applicationCommands(client.user.id), { body });
+    console.log('Слэш-команды зарегистрированы глобально (до часа на распространение)');
+  }
+}
+
+client.once(Events.ClientReady, () => {
+  registerCommands().catch((e) => console.error('[commands]', e?.message || e));
+});
+
+process.on('SIGINT', () => {
+  console.log('Выхожу...');
+  client.destroy();
+  process.exit(0);
+});
+
+process.on('uncaughtException', (e) => console.error('[uncaughtException]', e?.stack || e));
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e?.stack || e));
+
+client.login(TOKEN);
