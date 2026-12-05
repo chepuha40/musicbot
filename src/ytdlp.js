@@ -452,9 +452,14 @@ export async function resolveDirectStream(track) {
     }
     const data = await res.json();
     const status = data?.playabilityStatus?.status;
+    const reason = data?.playabilityStatus?.reason || '';
     if (status !== 'OK' || data?.videoDetails?.isLiveContent) {
+      if (status === 'ERROR' && isVideoUnavailable(reason)) {
+        console.log(`[stream ${id}] android_vr: недоступно (${reason})`);
+        return { source: null, fatalReason: 'видео недоступно или удалено' };
+      }
       noteDirectResult(false);
-      console.log(`[stream ${id}] android_vr: ${status || 'no-status'}, перехожу на yt-dlp`);
+      console.log(`[stream ${id}] android_vr: ${status || 'no-status'}${reason ? ` (${reason})` : ''}, перехожу на yt-dlp`);
       return null;
     }
     const best = pickBestAudioFormat(data?.streamingData);
@@ -511,6 +516,10 @@ export async function resolveYtDlpStream(track) {
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   if (timedOut || code !== 0) {
     if (!withCookies && isBotCheck(err) && cookiesAvailable()) preferCookies = true;
+    if (isVideoUnavailable(err)) {
+      console.log(`[stream ${id}] yt-dlp -g (${client}): видео недоступно (${elapsed}с)`);
+      return { source: null, fatalReason: 'видео недоступно или удалено' };
+    }
     console.log(`[stream ${id}] yt-dlp -g (${client}) не вышел (${elapsed}с), пробую скачивание`);
     return null;
   }
@@ -581,6 +590,12 @@ function isBotCheck(text) {
   return /sign in to confirm you.?re not a bot/i.test(s) || (/confirm you/i.test(s) && /not a bot/i.test(s)) || /not a bot\b/i.test(s);
 }
 
+function isVideoUnavailable(text) {
+  return /video unavailable|this video is unavailable|private video|this video is private|removed by the uploader|does not exist|has been removed/i.test(
+    String(text || ''),
+  );
+}
+
 // Короткая понятная причина вместо сырого stderr. Полный текст всегда идёт в console.error.
 export function classifyYtDlpError(text, code) {
   const s = String(text || '');
@@ -594,7 +609,7 @@ export function classifyYtDlpError(text, code) {
     return 'нет связи с YouTube (проверь прокси)';
   }
   if (/requested format|which is not available|format is not available/i.test(s)) return 'нужный аудиоформат недоступен';
-  if (/video unavailable|this video is unavailable|private video|removed by the uploader|does not exist/i.test(s)) {
+  if (isVideoUnavailable(s)) {
     return 'видео недоступно или удалено';
   }
   if (/enoent|no such file/i.test(s)) return 'yt-dlp не найден (проверь YTDLP_PATH)';
@@ -1058,6 +1073,7 @@ export async function ensureTrackWithReason(track) {
         }
 
         console.error(`[download ${id} via ${tag}] ${short(err) || 'без вывода'} || код ${code} (${elapsed}с)`);
+        if (isVideoUnavailable(err)) return 'unavailable';
         // Возрастной фильтр и проверка на бота не зависят от клиента: без cookies остальных не гоняем.
         if (!withCookies && (sawAgeBlock || sawBotCheck)) break;
       }
@@ -1066,7 +1082,7 @@ export async function ensureTrackWithReason(track) {
 
     for (const withCookies of passes) {
       const ok = await runPass(withCookies);
-      if (ok === 'too-big') return { file: null, reason: lastReason };
+      if (ok === 'too-big' || ok === 'unavailable') return { file: null, reason: lastReason };
       if (ok) return ok;
     }
     if ((sawAgeBlock || sawBotCheck) && cookiesAvailable() && !passes.includes(true)) {

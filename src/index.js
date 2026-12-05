@@ -2,7 +2,7 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import os from 'node:os';
 import { Client, EmbedBuilder, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
-import { MusicManager, pluralTracks } from './player.js';
+import { MusicManager, pluralTracks, shuffleTracks } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
 import { cacheStats, isDirectStreamActive, jsRuntimeInfo, pruneCache, searchTrackDetailed, videoId, ytDlpInfo } from './ytdlp.js';
 
@@ -70,6 +70,7 @@ function helpPayload() {
           `\`включи ${ALIAS}\` — играть плейлист «${ALIAS}»`,
           '`включи <трек / ссылка>` — играть конкретное',
           '`скип` / `дальше` — следующий трек',
+          '`рандом` / `перемешай` — перемешать очередь (или включить плейлист вперемешку)',
           '`стоп` / `выйди` — остановить и выйти',
           '`очередь` — что играет и что дальше',
         ].join('\n'),
@@ -102,21 +103,42 @@ function isAliasQuery(query) {
   });
 }
 
+const SHUFFLE_CMD_RE = /^(?:[!/])?(?:рандом|перемешай|перемешать|вперемешку|шафл|микс|shuffle)$/;
+const SHUFFLE_TOKEN_RE = /(?:^|\s)(?:рандом\S*|перемеша\S*|вперемешку|шафл|микс|shuffle)(?=\s|$)/g;
+
+function extractShuffleQuery(query) {
+  const normalized = norm(query);
+  if (!SHUFFLE_TOKEN_RE.test(normalized)) {
+    SHUFFLE_TOKEN_RE.lastIndex = 0;
+    return { query, shuffle: false };
+  }
+  SHUFFLE_TOKEN_RE.lastIndex = 0;
+  const rest = normalized.replace(SHUFFLE_TOKEN_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!rest || isAliasQuery(rest)) {
+    return { query: rest || ALIAS, shuffle: true };
+  }
+  return { query, shuffle: false };
+}
+
 function say(channel, text) {
   return channel?.send?.(text).catch(() => {});
 }
 
-async function playFlow({ guild, member, channel, query, respond }) {
+async function playFlow({ guild, member, channel, query, shuffle = false, respond }) {
   const vc = member?.voice?.channel;
   if (!vc) {
     await respond('Зайди сначала в голосовой канал, я подрублюсь к тебе.');
     return;
   }
 
+  const parsed = extractShuffleQuery(query);
+  const effectiveQuery = parsed.query;
+  const shouldShuffle = shuffle || parsed.shuffle;
+
   let tracks = [];
   let note = '';
 
-  if (isAliasQuery(query)) {
+  if (isAliasQuery(effectiveQuery)) {
     tracks = aliasTracks();
     if (!tracks.length) {
       if (MUSIC_CHANNEL_ID) {
@@ -133,7 +155,7 @@ async function playFlow({ guild, member, channel, query, respond }) {
   }
 
   if (!tracks.length) {
-    const q = query || ALIAS;
+    const q = effectiveQuery || ALIAS;
     let found = null;
     let failReason = null;
     const directId = videoId(q);
@@ -155,6 +177,10 @@ async function playFlow({ guild, member, channel, query, respond }) {
     tracks = [found];
   }
 
+  if (shouldShuffle && tracks.length > 1) {
+    tracks = shuffleTracks(tracks);
+  }
+
   const list = tracks
     .slice(0, 5)
     .map((t, idx) => (tracks.length > 1 ? `\`${idx + 1}.\` ${t.title || t.id}` : `**${t.title || t.id}**`))
@@ -162,12 +188,53 @@ async function playFlow({ guild, member, channel, query, respond }) {
   const tail = tracks.length > 5 ? `\n*…и ещё ${pluralTracks(tracks.length - 5)}*` : '';
   const embed = new EmbedBuilder()
     .setColor(0x5865f2)
-    .setAuthor({ name: `Врубаю в ${vc.name}` })
+    .setAuthor({
+      name: shouldShuffle && tracks.length > 1 ? `Врубаю вперемешку в ${vc.name}` : `Врубаю в ${vc.name}`,
+    })
     .setDescription(`${list}${tail}`)
     .setFooter({ text: note || `Добавлено: ${pluralTracks(tracks.length)}` });
   await respond({ content: '', embeds: [embed] });
 
   await music.play(guild, vc, channel, tracks);
+}
+
+async function shuffleFlow({ guild, member, channel, respond }) {
+  const res = music.shuffle(guild.id);
+  if (res.status === 'shuffled') {
+    const list = res.preview
+      .map((t, idx) => `\`${idx + 1}.\` ${t.title || t.id}`)
+      .join('\n');
+    const tail = res.count > res.preview.length ? `\n*…и ещё ${pluralTracks(res.count - res.preview.length)}*` : '';
+    const embed = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setAuthor({ name: `Перемешал очередь (${pluralTracks(res.count)})` })
+      .setDescription(`${list}${tail}`);
+    await respond({ content: '', embeds: [embed] });
+    return;
+  }
+
+  if (res.status === 'too_short') {
+    await respond(
+      res.count === 1
+        ? 'В очереди остался 1 трек — перемешивать нечего.'
+        : 'В очереди нет следующих треков — перемешивать нечего.',
+    );
+    return;
+  }
+
+  if (member?.voice?.channel) {
+    await playFlow({
+      guild,
+      member,
+      channel,
+      query: ALIAS,
+      shuffle: true,
+      respond,
+    });
+    return;
+  }
+
+  await respond(`Очередь пустая. Зайди в голосовой канал, чтобы включить «${ALIAS}» вперемешку.`);
 }
 
 async function collectFlow(guild, channel) {
@@ -237,7 +304,8 @@ client.once(Events.ClientReady, async (c) => {
 
 client.on(Events.MessageCreate, async (msg) => {
   if (!msg.guild || msg.author.bot || !msg.content) return;
-  const low = norm(msg.content).trim();
+  const raw = msg.content.trim();
+  const low = norm(raw);
   const respond = (text) => say(msg.channel, text);
 
   if (/^(?:[!/])?(?:скип|next|дальше)$/.test(low)) {
@@ -251,6 +319,14 @@ client.on(Events.MessageCreate, async (msg) => {
   if (/^(?:[!/])?(?:очередь|queue)$/.test(low)) {
     return respond(music.describeQueue(msg.guild.id));
   }
+  if (SHUFFLE_CMD_RE.test(low)) {
+    return shuffleFlow({
+      guild: msg.guild,
+      member: msg.member,
+      channel: msg.channel,
+      respond,
+    });
+  }
   if (/^(?:[!/])?(?:команды|команда|помощь|помоги|help|\?)$/.test(low)) {
     return respond(helpPayload());
   }
@@ -262,10 +338,10 @@ client.on(Events.MessageCreate, async (msg) => {
   }
 
   let query = null;
-  const m = low.match(/^(?:[!/])?(?:включи|вкл|играй|сыграй|play)(?:\s+(.*))?$/);
+  const m = raw.match(/^(?:[!/])?(?:включи|вкл|играй|сыграй|play)(?:\s+(.*))?$/i);
   if (m) query = cleanQuery(m[1] || '');
   if (query === null) {
-    const m2 = low.match(/(?:^|\s)включи(?:\s+(.*))?$/);
+    const m2 = raw.match(/(?:^|\s)включи(?:\s+(.*))?$/i);
     if (m2) query = cleanQuery(m2[1] || '');
   }
   if (query === null) return;
@@ -288,6 +364,7 @@ const commands = [
     .addStringOption((o) =>
       o.setName('что').setDescription(`Трек, ссылка или плейлист (например: ${ALIAS})`).setRequired(false)),
   new SlashCommandBuilder().setName('скип').setDescription('Следующий трек'),
+  new SlashCommandBuilder().setName('рандом').setDescription('Перемешать очередь или включить плейлист в случайном порядке'),
   new SlashCommandBuilder().setName('стоп').setDescription('Остановить и выйти из канала'),
   new SlashCommandBuilder().setName('очередь').setDescription('Что играет и что дальше'),
   new SlashCommandBuilder().setName('собрать').setDescription('Пересобрать плейлист из истории канала с музыкой'),
@@ -311,6 +388,13 @@ client.on(Events.InteractionCreate, async (i) => {
     } else if (i.commandName === 'скип') {
       music.skip(i.guild.id);
       await i.editReply('⏭️');
+    } else if (i.commandName === 'рандом') {
+      await shuffleFlow({
+        guild: i.guild,
+        member: i.member,
+        channel: i.channel,
+        respond: (payload) => i.editReply(payload).catch(() => {}),
+      });
     } else if (i.commandName === 'стоп') {
       music.stop(i.guild.id);
       await i.editReply('Вышел из канала.');

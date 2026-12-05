@@ -26,6 +26,7 @@ const VOLUME = Math.min(1, Math.max(0.05, Number(process.env.VOLUME || 0.8)));
 const IDLE_LEAVE_MS = Number(process.env.IDLE_LEAVE_MIN || 5) * 60_000;
 const MAX_ATTEMPTS_PER_TRACK = 3;
 const OPUS_BITRATE = process.env.OPUS_BITRATE || '96k';
+const OPUS_COMPRESSION = process.env.OPUS_COMPRESSION || '0';
 
 const COLORS = {
   playing: 0x2ecc71,
@@ -42,6 +43,20 @@ export function pluralTracks(n) {
   if (mod10 === 1) return `${num} трек`;
   if (mod10 >= 2 && mod10 <= 4) return `${num} трека`;
   return `${num} треков`;
+}
+
+export function shuffleTracks(list) {
+  const src = Array.isArray(list) ? list : [];
+  const arr = [...src];
+  if (arr.length < 2) return arr;
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  if (arr.every((item, idx) => item === src[idx])) {
+    [arr[0], arr[1]] = [arr[1], arr[0]];
+  }
+  return arr;
 }
 
 function trackLink(track) {
@@ -94,7 +109,7 @@ function spawnOpus(source) {
       '-af', `volume=${VOLUME}`,
       '-ac', '2', '-ar', '48000',
       '-c:a', 'libopus', '-b:a', OPUS_BITRATE,
-      '-compression_level', '3',
+      '-compression_level', OPUS_COMPRESSION,
       '-application', 'audio',
       '-f', 'ogg', 'pipe:1',
     ],
@@ -349,9 +364,15 @@ export class MusicManager {
     if (fast?.source) {
       return { source: fast.source, title: fast.title || track.title || '', reason: null, fast: Boolean(fast.fast) };
     }
+    if (fast?.fatalReason) {
+      return { source: null, title: track.title || '', reason: fast.fatalReason, fast: false };
+    }
     const streamed = await resolveYtDlpStream({ id, title: track.title });
     if (streamed?.source) {
       return { source: streamed.source, title: streamed.title || track.title || '', reason: null, fast: false };
+    }
+    if (streamed?.fatalReason) {
+      return { source: null, title: track.title || '', reason: streamed.fatalReason, fast: false };
     }
     const res = await ensureTrackWithReason({ id, title: track.title });
     if (res.file) {
@@ -514,6 +535,20 @@ export class MusicManager {
       s.player.stop(true);
     }
     return true;
+  }
+
+  shuffle(guildId) {
+    const s = this.states.get(guildId);
+    if (!s || (!s.current && !s.queue.length)) {
+      return { status: 'empty', count: 0, preview: [] };
+    }
+    if (s.queue.length < 2) {
+      return { status: 'too_short', count: s.queue.length, preview: [...s.queue] };
+    }
+    const shuffled = shuffleTracks(s.queue);
+    s.queue.splice(0, s.queue.length, ...shuffled);
+    if (s.current) this.schedulePrefetch(s);
+    return { status: 'shuffled', count: s.queue.length, preview: s.queue.slice(0, 5) };
   }
 
   clearPrefetch(s) {
