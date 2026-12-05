@@ -186,6 +186,22 @@ const scMisses = new Map(); // название -> когда искали и н
 const inFlight = new Map();
 const clientCooldownUntil = new Map();
 let lastSearchError = null;
+// После первой «проверки на бота» все запросы идут с cookies. YTDLP_ALWAYS_COOKIES=1 включает сразу.
+let preferCookies = process.env.YTDLP_ALWAYS_COOKIES === '1';
+// SoundCloud с IP дата-центра часто отдаёт 403: не дёргаем его на каждом треке.
+let scBlockedUntil = 0;
+// С cookies tv отвечает «page needs to be reloaded», mweb без PO-токена не отдаёт форматы.
+const COOKIE_CLIENTS = (process.env.YTDLP_COOKIE_CLIENTS || 'default,web_safari')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const useCookies = () => preferCookies && cookiesAvailable();
+
+function cookieClients() {
+  const active = COOKIE_CLIENTS.filter((c) => !isClientCoolingDown(c));
+  return active.length ? active : [COOKIE_CLIENTS[0] || 'default'];
+}
 
 // Почему последний поиск вернул пусто: null — реально ничего не нашлось.
 export function lastSearchReason() {
@@ -376,7 +392,7 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
   for (const client of clients) {
     const t0 = Date.now();
     const { code, out, err, timedOut } = await run([
-      ...extraArgs(),
+      ...extraArgs({ withCookies: useCookies() }),
       ...clientArgs(client),
       '--flat-playlist',
       '--print', '%(id)s\t%(title)s',
@@ -397,7 +413,10 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
       if (/unable to resolve host|proxy|403|429|requested format is not available/i.test(err)) {
         markClientCooldown(client, `ошибка поиска (${code})`);
       }
-      if (isBotCheck(err)) markClientCooldown(client, 'проверка на бота при поиске');
+      if (isBotCheck(err)) {
+        markClientCooldown(client, 'проверка на бота при поиске');
+        if (cookiesAvailable()) preferCookies = true;
+      }
       continue;
     }
 
@@ -437,9 +456,10 @@ export async function trackFromUrl(url) {
   const id = videoId(url);
   if (!id) return null;
 
-  for (const client of candidateClients()) {
+  const withCookies = useCookies();
+  for (const client of withCookies ? cookieClients() : candidateClients()) {
     const { code, out, err, timedOut } = await run([
-      ...extraArgs(),
+      ...extraArgs({ withCookies }),
       ...clientArgs(client),
       '--skip-download',
       '--print', '%(id)s\t%(title)s\t%(duration)s',
@@ -451,6 +471,11 @@ export async function trackFromUrl(url) {
       continue;
     }
     if (code !== 0) {
+      if (!withCookies && isBotCheck(err) && cookiesAvailable()) {
+        preferCookies = true;
+        console.log('[ytdlp] YouTube просит вход, дальше все запросы идут с cookies');
+        return trackFromUrl(url);
+      }
       if (isAgeRestricted(err)) {
         console.warn(`[meta ${id} via ${client}] возрастное ограничение`);
       }
@@ -525,6 +550,7 @@ function cleanupPartFiles(id) {
 async function soundcloudFallback(id, title) {
   const key = String(title).trim().toLowerCase();
   const missAt = scMisses.get(key) || 0;
+  if (Date.now() < scBlockedUntil) return null;
   if (Date.now() - missAt < SC_MISS_TTL_MS) return null; // недавно уже не нашли
 
   const t0 = Date.now();
@@ -552,6 +578,10 @@ async function soundcloudFallback(id, title) {
 
   cleanupPartFiles(id);
   scMisses.set(key, Date.now());
+  if (/403|forbidden/i.test(err)) {
+    scBlockedUntil = Date.now() + 30 * 60_000;
+    console.warn('[ytdlp] SoundCloud отдаёт 403 с этого IP, выключаю его на 30 минут');
+  }
   console.error(
     `[download ${id} via soundcloud] ничего не вышло: ${timedOut ? 'таймаут' : short(err) || 'пусто'} || код ${code} (${elapsed}с)`,
   );
@@ -583,9 +613,9 @@ export async function ensureTrackWithReason(track) {
     let relaxedFormat = false;
 
     // Проход 1: без cookies. Проход 2 (только если был возрастной фильтр): с cookies.
-    const passes = [false];
+    const passes = [useCookies()];
     const runPass = async (withCookies) => {
-      for (const client of candidateClients()) {
+      for (const client of withCookies ? cookieClients() : candidateClients()) {
         const t0 = Date.now();
         const { code, out, err, timedOut } = await run([
           ...extraArgs({ withCookies }),
@@ -636,8 +666,8 @@ export async function ensureTrackWithReason(track) {
         }
 
         console.error(`[download ${id} via ${tag}] ${short(err) || 'без вывода'} || код ${code} (${elapsed}с)`);
-        // Возрастной фильтр — проблема трека, а не клиента: нет смысла гонять остальных без cookies.
-        if (!withCookies && sawAgeBlock) break;
+        // Возрастной фильтр и проверка на бота не зависят от клиента: без cookies остальных не гоняем.
+        if (!withCookies && (sawAgeBlock || sawBotCheck)) break;
       }
       return null;
     };
@@ -647,13 +677,18 @@ export async function ensureTrackWithReason(track) {
       if (ok === 'too-big') return { file: null, reason: lastReason };
       if (ok) return ok;
     }
-    if (sawAgeBlock && cookiesAvailable()) {
-      console.log(`[download ${id}] возрастной фильтр, повторяю с cookies`);
+    if ((sawAgeBlock || sawBotCheck) && cookiesAvailable() && !passes.includes(true)) {
+      if (sawBotCheck) {
+        // IP хостинга помечен: дальше сразу с cookies, чтобы не терять секунды на каждом треке.
+        if (!preferCookies) console.log('[ytdlp] YouTube просит вход, дальше все запросы идут с cookies');
+        preferCookies = true;
+      }
+      console.log(`[download ${id}] ${sawBotCheck ? 'проверка на бота' : 'возрастной фильтр'}, повторяю с cookies`);
       const ok = await runPass(true);
       if (ok === 'too-big') return { file: null, reason: lastReason };
       if (ok) return ok;
-    } else if (sawAgeBlock) {
-      console.error(`[download ${id}] возрастной фильтр, а cookies не заданы (YTDLP_COOKIES не найден)`);
+    } else if ((sawAgeBlock || sawBotCheck) && !cookiesAvailable()) {
+      console.error(`[download ${id}] YouTube просит cookies, а они не заданы (YTDLP_COOKIES_B64 / YTDLP_COOKIES)`);
     }
 
     if (SOUNDCLOUD_FALLBACK && track.title) {
