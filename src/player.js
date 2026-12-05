@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import ffmpegPath from 'ffmpeg-static';
 import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
+  StreamType,
   VoiceConnectionStatus,
   createAudioPlayer,
   createAudioResource,
@@ -14,6 +16,7 @@ import { ensureTrackWithReason, searchCandidates } from './ytdlp.js';
 import { coreKey, norm, trackDedupKey } from './history.js';
 
 if (ffmpegPath) process.env.FFMPEG_PATH = ffmpegPath;
+const FFMPEG = ffmpegPath && fs.existsSync(ffmpegPath) ? ffmpegPath : 'ffmpeg';
 
 const DATA_DIR = path.resolve('data');
 const RESOLVED_FILE = path.join(DATA_DIR, 'resolved.json');
@@ -21,6 +24,47 @@ const RESOLVED_FILE = path.join(DATA_DIR, 'resolved.json');
 const VOLUME = Math.min(1, Math.max(0.05, Number(process.env.VOLUME || 0.8)));
 const IDLE_LEAVE_MS = Number(process.env.IDLE_LEAVE_MIN || 5) * 60_000;
 const MAX_ATTEMPTS_PER_TRACK = 3;
+const OPUS_BITRATE = process.env.OPUS_BITRATE || '96k';
+
+// ffmpeg сам применяет громкость и кодирует в Opus. Так в JS нет ни PCM-громкости, ни opusscript:
+// на хостинге с четвертью ядра именно это давало заикания.
+function spawnOpus(file) {
+  const proc = spawn(
+    FFMPEG,
+    [
+      '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-threads', '1',
+      '-i', file,
+      '-vn', '-sn', '-dn',
+      '-af', `volume=${VOLUME}`,
+      '-ac', '2', '-ar', '48000',
+      '-c:a', 'libopus', '-b:a', OPUS_BITRATE,
+      '-compression_level', '5',
+      '-application', 'audio',
+      '-f', 'ogg', 'pipe:1',
+    ],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  let err = '';
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (d) => {
+    err = (err + d).slice(-500);
+  });
+  proc.on('error', (e) => console.error('[ffmpeg] не запустился:', e?.message || e));
+  proc.on('close', (code, signal) => {
+    if (code && !signal) console.error(`[ffmpeg] код ${code}: ${err.trim()}`);
+  });
+  proc.stdout.on('error', () => {});
+  return proc;
+}
+
+function killProc(s) {
+  const p = s.ffmpeg;
+  s.ffmpeg = null;
+  if (p && p.exitCode === null && !p.killed) {
+    try { p.kill('SIGKILL'); } catch {}
+  }
+}
 
 // Причина для чата: без переводов строк, ссылок и прочего мусора из stderr.
 function brief(text) {
@@ -98,9 +142,8 @@ async function waitForTrackFinish(player, state) {
     };
 
     const onIdle = () => {
-      if (sawPlaying || state.skipRequested || !state.connection) {
-        cleanup();
-      }
+      // play() уже вызван, значит любой Idle относится к этому треку (в т.ч. ffmpeg упал до старта).
+      cleanup();
     };
 
     const onError = (err) => {
@@ -146,6 +189,7 @@ export class MusicManager {
         loop: false,
         skipRequested: false,
         idleTimer: null,
+        ffmpeg: null,
       };
       player.on('error', (e) => {
         console.error('[audioPlayer error]', e?.message || e);
@@ -343,9 +387,11 @@ export class MusicManager {
       s.current = track;
       let resource;
       try {
-        resource = createAudioResource(file, { inlineVolume: true });
-        resource.volume?.setVolume(VOLUME);
+        const proc = spawnOpus(file);
+        s.ffmpeg = proc;
+        resource = createAudioResource(proc.stdout, { inputType: StreamType.OggOpus });
       } catch (e) {
+        killProc(s);
         s.current = null;
         await this.say(
           s,
@@ -361,6 +407,7 @@ export class MusicManager {
       );
 
       await waitForTrackFinish(s.player, s);
+      killProc(s);
       s.current = null;
     }
 
@@ -395,6 +442,7 @@ export class MusicManager {
     s.current = null;
     s.skipRequested = false;
     try { s.player.stop(true); } catch {}
+    killProc(s);
     try { s.connection?.destroy(); } catch {}
     s.connection = null;
     this.scheduleLeave(s, 0);

@@ -1,10 +1,10 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import os from 'node:os';
-import { Client, Events, GatewayIntentBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { Client, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, searchTrackDetailed, trackFromUrl, videoId, ytDlpInfo } from './ytdlp.js';
+import { cacheStats, pruneCache, searchTrackDetailed, trackFromUrl, videoId, ytDlpInfo } from './ytdlp.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -25,6 +25,19 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildVoiceStates,
   ],
+  // На 256 МБ не держим в памяти то, что боту не нужно.
+  makeCache: Options.cacheWithLimits({
+    ...Options.DefaultMakeCacheSettings,
+    MessageManager: 20,
+    ReactionManager: 0,
+    PresenceManager: 0,
+    GuildStickerManager: 0,
+    GuildEmojiManager: 0,
+  }),
+  sweepers: {
+    ...Options.DefaultSweeperSettings,
+    messages: { interval: 600, lifetime: 900 },
+  },
 });
 
 const music = new MusicManager();
@@ -174,6 +187,7 @@ function memLimitMb() {
 client.once(Events.ClientReady, async (c) => {
   console.log(`Бот в сети: ${c.user.tag}`);
   console.log(`Триггер: "включи ${ALIAS}", алиас: ${ALIAS}, канал истории: ${MUSIC_CHANNEL_ID || 'нет'}`);
+  pruneCache();
   console.log(`Кэш: ${JSON.stringify(cacheStats())}`);
   const bin = await ytDlpInfo();
   console.log(
@@ -190,7 +204,7 @@ client.once(Events.ClientReady, async (c) => {
   console.log(`Память: лимит ${limitMb} МБ, heap ${heapArg ? heapArg + ' МБ' : 'по умолчанию'}`);
   if (limitMb < 400 && !heapArg) {
     console.warn(
-      'Мало RAM: задай NODE_OPTIONS=--max-old-space-size=160, иначе node-процесс n-challenge и ffmpeg могут ловить OOM (returncode -9).',
+      'Мало RAM: запускай через npm start или задай NODE_OPTIONS=--max-old-space-size=96, иначе бот, yt-dlp и ffmpeg могут не влезть в лимит.',
     );
   }
 

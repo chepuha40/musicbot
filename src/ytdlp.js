@@ -3,10 +3,14 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const BUNDLED_DIR = path.resolve(process.env.YTDLP_DIR || 'bin');
-const YTDLP_RELEASE_URL =
-  process.platform === 'win32'
-    ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
-    : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+const releaseUrl = (asset) => `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${asset}`;
+
+// Сначала лёгкий zipapp (3 МБ, нужен python3), если python нет, то самодостаточная сборка.
+function releaseAssets() {
+  if (process.platform === 'win32') return ['yt-dlp.exe'];
+  if (process.platform === 'darwin') return ['yt-dlp_macos'];
+  return ['yt-dlp', process.arch === 'arm64' ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux'];
+}
 
 const binaryName = () => (process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
 
@@ -74,11 +78,11 @@ function probeBinary(cmd, args = ['--version']) {
   });
 }
 
-async function downloadBinary(dest) {
+async function downloadBinary(dest, url) {
   try {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
   } catch {}
-  const res = await fetch(YTDLP_RELEASE_URL, { redirect: 'follow' });
+  const res = await fetch(url, { redirect: 'follow' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length < 1_000_000) throw new Error(`подозрительно маленький файл (${buf.length} байт)`);
@@ -126,18 +130,21 @@ export function resolveYtDlp(force = false) {
     attempts.push('в PATH нет yt-dlp');
 
     if (process.env.YTDLP_DOWNLOAD !== '0') {
-      try {
-        console.log(`[ytdlp] скачиваю бинарник в ${local}...`);
-        await downloadBinary(local);
-        const version = await probeBinary(local);
-        if (version) {
-          binaryInfo = { path: local, version, source: 'скачан' };
-          console.log(`[ytdlp] скачал ${version} в ${local}`);
-          return binaryInfo;
+      for (const asset of releaseAssets()) {
+        try {
+          console.log(`[ytdlp] скачиваю ${asset} в ${local}...`);
+          await downloadBinary(local, releaseUrl(asset));
+          const version = await probeBinary(local);
+          if (version) {
+            binaryInfo = { path: local, version, source: `скачан ${asset}` };
+            console.log(`[ytdlp] скачал ${version} в ${local}`);
+            return binaryInfo;
+          }
+          attempts.push(`${asset} не запускается`);
+        } catch (e) {
+          attempts.push(`${asset}: скачать не вышло: ${e?.message || e}`);
         }
-        attempts.push('скачанный файл не запускается');
-      } catch (e) {
-        attempts.push(`скачать не вышло: ${e?.message || e}`);
+        try { fs.unlinkSync(local); } catch {}
       }
     }
 
@@ -154,6 +161,9 @@ export async function ytDlpInfo() {
   return resolveYtDlp();
 }
 export const CACHE_DIR = path.resolve(process.env.CACHE_DIR || 'data/cache');
+// Диск на хостинге маленький: держим кэш в пределах CACHE_MAX_MB, длинные миксы не качаем.
+const CACHE_MAX_MB = Number(process.env.CACHE_MAX_MB || 200);
+const MAX_FILE_MB = Number(process.env.YTDLP_MAX_FILE_MB || 40);
 
 const UA = '--user-agent';
 // 'default' = не навязывать player_client, пусть yt-dlp выбирает сам (у вас так форматы находились).
@@ -264,8 +274,10 @@ function extraArgs({ withCookies = false } = {}) {
   if (process.env.YTDLP_EXTRA_ARGS) {
     args.push(...process.env.YTDLP_EXTRA_ARGS.split(' ').filter(Boolean));
   }
-  // JS-движок для n-challenge: путь/имя рантайма задаётся снаружи, по умолчанию не навязываем.
-  if (process.env.YTDLP_JS_RUNTIMES) args.push('--js-runtimes', process.env.YTDLP_JS_RUNTIMES);
+  // JS-движок для n-challenge. На Node-хостинге deno нет, поэтому по умолчанию даём текущий node.
+  // YTDLP_JS_RUNTIMES=none отключает флаг (для старых yt-dlp, которые его не знают).
+  const jsRuntimes = process.env.YTDLP_JS_RUNTIMES || `node:${process.execPath}`;
+  if (jsRuntimes !== 'none') args.push('--js-runtimes', jsRuntimes);
   if (process.env.YTDLP_REMOTE_COMPONENTS) {
     args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS);
   }
@@ -461,6 +473,45 @@ function findCached(id) {
   return f ? path.join(CACHE_DIR, f) : null;
 }
 
+// Удаляем самые давно игранные файлы, пока кэш не влезет в targetMb.
+export function pruneCache({ keepId = null, targetMb = CACHE_MAX_MB } = {}) {
+  if (!(CACHE_MAX_MB > 0) || !fs.existsSync(CACHE_DIR)) return;
+  const entries = [];
+  let total = 0;
+  for (const n of fs.readdirSync(CACHE_DIR)) {
+    if (n.endsWith('.json')) continue;
+    const full = path.join(CACHE_DIR, n);
+    let st;
+    try { st = fs.statSync(full); } catch { continue; }
+    const id = n.split('.')[0];
+    if ((n.endsWith('.part') || n.endsWith('.ytdl')) && !inFlight.has(id)) {
+      try { fs.unlinkSync(full); } catch {}
+      continue;
+    }
+    total += st.size;
+    entries.push({ n, id, size: st.size, t: st.mtimeMs });
+  }
+  const limit = Math.max(0, targetMb) * 1048576;
+  entries.sort((a, b) => a.t - b.t);
+  for (const e of entries) {
+    if (total <= limit) break;
+    if (e.id === keepId || inFlight.has(e.id)) continue;
+    try {
+      fs.unlinkSync(path.join(CACHE_DIR, e.n));
+      try { fs.unlinkSync(path.join(CACHE_DIR, `${e.id}.json`)); } catch {}
+      total -= e.size;
+      console.log(`[cache] удалил ${e.n} (${(e.size / 1048576).toFixed(1)} МБ), лимит ${CACHE_MAX_MB} МБ`);
+    } catch {}
+  }
+}
+
+function touch(file) {
+  try {
+    const now = new Date();
+    fs.utimesSync(file, now, now);
+  } catch {}
+}
+
 function cleanupPartFiles(id) {
   if (!fs.existsSync(CACHE_DIR)) return;
   for (const f of fs.readdirSync(CACHE_DIR)) {
@@ -484,6 +535,7 @@ async function soundcloudFallback(id, title) {
     '--max-downloads', '1',
     '--print', '%(title)s | %(uploader)s',
     '--no-simulate',
+    '--max-filesize', `${MAX_FILE_MB}M`,
     '-o', path.join(CACHE_DIR, `${id}.%(ext)s`),
     `scsearch3:${title}`,
   ], { timeout: DOWNLOAD_TIMEOUT_MS });
@@ -514,6 +566,7 @@ export async function ensureTrackWithReason(track) {
 
   const cached = findCached(id);
   if (cached && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
+    touch(cached);
     return { file: cached, reason: null };
   }
 
@@ -521,6 +574,8 @@ export async function ensureTrackWithReason(track) {
 
   const job = (async () => {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
+    // Освобождаем место под новый файл заранее, чтобы не упереться в диск.
+    pruneCache({ targetMb: CACHE_MAX_MB - MAX_FILE_MB });
     let lastReason = 'не удалось скачать';
     let sawAgeBlock = false;
     let sawBotCheck = false;
@@ -532,10 +587,11 @@ export async function ensureTrackWithReason(track) {
     const runPass = async (withCookies) => {
       for (const client of candidateClients()) {
         const t0 = Date.now();
-        const { code, err, timedOut } = await run([
+        const { code, out, err, timedOut } = await run([
           ...extraArgs({ withCookies }),
           ...clientArgs(client),
           '-f', relaxedFormat ? 'bestaudio/best' : 'bestaudio[ext=webm]/bestaudio/best',
+          '--max-filesize', `${MAX_FILE_MB}M`,
           '-o', path.join(CACHE_DIR, '%(id)s.%(ext)s'),
           `https://www.youtube.com/watch?v=${id}`,
         ], { timeout: DOWNLOAD_TIMEOUT_MS });
@@ -547,6 +603,7 @@ export async function ensureTrackWithReason(track) {
         if (code === 0 && file && fs.existsSync(file) && fs.statSync(file).size > 0) {
           cleanupPartFiles(id);
           console.log(`[download ${id}] ok via ${tag} (${elapsed}с)`);
+          pruneCache({ keepId: id });
           if (track.title) {
             try {
               fs.writeFileSync(
@@ -560,6 +617,11 @@ export async function ensureTrackWithReason(track) {
         }
 
         cleanupPartFiles(id);
+        if (/larger than max-filesize/i.test(`${out}\n${err}`)) {
+          lastReason = `трек больше ${MAX_FILE_MB} МБ (длинный микс?)`;
+          console.error(`[download ${id}] ${lastReason}`);
+          return 'too-big';
+        }
         if (timedOut) {
           sawTimeout = true;
           lastReason = `таймаут скачивания (${elapsed}с)`;
@@ -582,20 +644,24 @@ export async function ensureTrackWithReason(track) {
 
     for (const withCookies of passes) {
       const ok = await runPass(withCookies);
+      if (ok === 'too-big') return { file: null, reason: lastReason };
       if (ok) return ok;
     }
     if (sawAgeBlock && cookiesAvailable()) {
       console.log(`[download ${id}] возрастной фильтр, повторяю с cookies`);
       const ok = await runPass(true);
+      if (ok === 'too-big') return { file: null, reason: lastReason };
       if (ok) return ok;
     } else if (sawAgeBlock) {
       console.error(`[download ${id}] возрастной фильтр, а cookies не заданы (YTDLP_COOKIES не найден)`);
     }
 
     if (SOUNDCLOUD_FALLBACK && track.title) {
+      pruneCache({ targetMb: CACHE_MAX_MB - MAX_FILE_MB });
       console.log(`[download ${id}] YouTube не отдал аудио, пробую SoundCloud`);
       const scFile = await soundcloudFallback(id, track.title);
       if (scFile) {
+        pruneCache({ keepId: id });
         try {
           fs.writeFileSync(
             path.join(CACHE_DIR, `${id}.json`),

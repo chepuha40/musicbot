@@ -5,7 +5,7 @@
   "type": "module",
   "main": "src/index.js",
   "scripts": {
-    "start": "node src/index.js",
+    "start": "node --max-old-space-size=96 src/index.js",
     "check": "node --check src/index.js && node --check src/player.js && node --check src/ytdlp.js && node --check src/history.js",
     "selftest": "node scripts/selftest.js",
     "postinstall": "node scripts/postinstall.js"

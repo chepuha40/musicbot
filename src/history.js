@@ -103,6 +103,7 @@ export async function scanChannel(channel, { limit = 1000 } = {}) {
   while (scanned < limit) {
     const batch = await channel.messages.fetch({
       limit: Math.min(100, limit - scanned),
+      cache: false,
       ...(before ? { before } : {}),
     });
     if (!batch.size) break;
