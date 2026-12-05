@@ -36,3 +36,4 @@ data/resolved.json
 
 # Скачанный бинарник yt-dlp
 bin/
+cookies.txt.b64
