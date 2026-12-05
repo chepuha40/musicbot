@@ -10,6 +10,36 @@ const YTDLP_RELEASE_URL =
 
 const binaryName = () => (process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
 
+const COOKIES_FILE = path.resolve(process.env.YTDLP_COOKIES_FILE || 'data/cookies.txt');
+
+// Панели хостинга не дают заливать файлы, поэтому куки можно передать строкой:
+// YTDLP_COOKIES_B64 (base64 от cookies.txt) или YTDLP_COOKIES_TEXT (как есть, \n = перевод строки).
+function prepareCookies() {
+  const b64 = process.env.YTDLP_COOKIES_B64;
+  const text = process.env.YTDLP_COOKIES_TEXT;
+  if (!b64 && !text) return null;
+  try {
+    const raw = b64
+      ? Buffer.from(String(b64).trim(), 'base64').toString('utf8')
+      : String(text).replace(/\\n/g, '\n');
+    if (!raw.trim()) return null;
+    fs.mkdirSync(path.dirname(COOKIES_FILE), { recursive: true });
+    const prev = fs.existsSync(COOKIES_FILE) ? fs.readFileSync(COOKIES_FILE, 'utf8') : null;
+    if (prev !== raw) fs.writeFileSync(COOKIES_FILE, raw, 'utf8');
+    process.env.YTDLP_COOKIES = COOKIES_FILE;
+    if (!globalThis.__cookiesLogged) {
+      globalThis.__cookiesLogged = true;
+      console.log(`[ytdlp] куки из окружения разложены в ${COOKIES_FILE}`);
+    }
+    return COOKIES_FILE;
+  } catch (e) {
+    console.error('[ytdlp] не смог разобрать куки из окружения:', e?.message || e);
+    return null;
+  }
+}
+
+prepareCookies();
+
 let binaryPromise = null;
 let binaryInfo = { path: null, version: null, source: null };
 
@@ -160,7 +190,7 @@ export function classifyYtDlpError(text, code) {
   const s = String(text || '');
   if (/YTDLP_MISSING/.test(s)) return 'yt-dlp не установлен на хосте';
   if (isAgeRestricted(s)) return 'возрастной фильтр YouTube, нужны cookies';
-  if (isBotCheck(s)) return "YouTube просит подтвердить, что не бот: нужны cookies (YTDLP_COOKIES)";
+  if (isBotCheck(s)) return 'YouTube просит подтвердить, что не бот: нужны cookies (YTDLP_COOKIES_B64 или YTDLP_COOKIES)';
   if (/http error 429|too many requests/i.test(s)) return 'YouTube временно режет запросы (429)';
   if (/http error 403|403 forbidden/i.test(s)) return 'YouTube отдал 403 (блокировка IP или нужен прокси)';
   if (/unable to resolve host|getaddrinfo|econnrefused|connection refused|errno 111|network is unreachable|tunnel connection failed|unable to connect to proxy|proxy|etimedout|timed out/i.test(s)) {
