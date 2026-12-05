@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import os from 'node:os';
 import { Client, Events, GatewayIntentBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
@@ -157,6 +159,18 @@ async function collectFlow(guild, channel) {
   return say(channel, `Готово. Плейлист «${ALIAS}»: ${res.top.length} треков из #${res.channel}.\n${list}`);
 }
 
+function memLimitMb() {
+  for (const f of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const raw = fs.readFileSync(f, 'utf8').trim();
+      if (!raw || raw === 'max') continue;
+      const mb = Math.round(Number(raw) / 1048576);
+      if (mb > 0 && mb < 1_000_000) return mb;
+    } catch {}
+  }
+  return Math.round(os.totalmem() / 1048576);
+}
+
 client.once(Events.ClientReady, async (c) => {
   console.log(`Бот в сети: ${c.user.tag}`);
   console.log(`Триггер: "включи ${ALIAS}", алиас: ${ALIAS}, канал истории: ${MUSIC_CHANNEL_ID || 'нет'}`);
@@ -168,6 +182,17 @@ client.once(Events.ClientReady, async (c) => {
       : 'yt-dlp: НЕ НАЙДЕН, поиск и скачивание не будут работать',
   );
   if (!bin.path) console.error('Поставь yt-dlp на хост или задай YTDLP_PATH в окружении.');
+
+  const limitMb = memLimitMb();
+  const heapArg = [...process.execArgv, String(process.env.NODE_OPTIONS || '')]
+    .join(' ')
+    .match(/--max-old-space-size=(\d+)/)?.[1];
+  console.log(`Память: лимит ${limitMb} МБ, heap ${heapArg ? heapArg + ' МБ' : 'по умолчанию'}`);
+  if (limitMb < 400 && !heapArg) {
+    console.warn(
+      'Мало RAM: задай NODE_OPTIONS=--max-old-space-size=160, иначе node-процесс n-challenge и ffmpeg могут ловить OOM (returncode -9).',
+    );
+  }
 
   if (!aliasTracks().length && MUSIC_CHANNEL_ID) {
     const guild = c.guilds.cache.first();

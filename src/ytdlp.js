@@ -180,6 +180,11 @@ function isAgeRestricted(text) {
   return /sign in to confirm your age|age-restricted|confirm your age/i.test(String(text || ''));
 }
 
+function isJscFailure(text) {
+  const s = String(text || '');
+  return /error running node process|returncode: -9|n challenge solving failed|signature solving failed|js runtime|ejs|heap out of memory/i.test(s);
+}
+
 function isBotCheck(text) {
   const s = String(text || '');
   return /sign in to confirm you.?re not a bot/i.test(s) || (/confirm you/i.test(s) && /not a bot/i.test(s)) || /not a bot\b/i.test(s);
@@ -189,6 +194,7 @@ function isBotCheck(text) {
 export function classifyYtDlpError(text, code) {
   const s = String(text || '');
   if (/YTDLP_MISSING/.test(s)) return 'yt-dlp не установлен на хосте';
+  if (isJscFailure(s)) return 'не хватает RAM на JS-движок yt-dlp (n-challenge)';
   if (isAgeRestricted(s)) return 'возрастной фильтр YouTube, нужны cookies';
   if (isBotCheck(s)) return 'YouTube просит подтвердить, что не бот: нужны cookies (YTDLP_COOKIES_B64 или YTDLP_COOKIES)';
   if (/http error 429|too many requests/i.test(s)) return 'YouTube временно режет запросы (429)';
@@ -237,7 +243,21 @@ function extraArgs() {
   if (process.env.YTDLP_EXTRA_ARGS) {
     args.push(...process.env.YTDLP_EXTRA_ARGS.split(' ').filter(Boolean));
   }
+  // JS-движок для n-challenge: путь/имя рантайма задаётся снаружи, по умолчанию не навязываем.
+  if (process.env.YTDLP_JS_RUNTIMES) args.push('--js-runtimes', process.env.YTDLP_JS_RUNTIMES);
+  if (process.env.YTDLP_REMOTE_COMPONENTS) {
+    args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS);
+  }
   return args;
+}
+
+// Дочерний node для n-challenge иначе жрёт всю RAM контейнера и ловит SIGKILL (-9).
+function childEnv() {
+  const heap = process.env.YTDLP_NODE_MAX_OLD_SPACE_MB || '64';
+  return {
+    ...process.env,
+    NODE_OPTIONS: `--max-old-space-size=${heap}`,
+  };
 }
 
 const clientArgs = (client) => (client ? ['--extractor-args', `youtube:player_client=${client}`] : []);
@@ -250,7 +270,7 @@ export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin.path, args, { windowsHide: true });
+      child = spawn(bin.path, args, { windowsHide: true, env: childEnv() });
     } catch (e) {
       resolve({ code: -1, out: '', err: String(e), timedOut: false });
       return;
@@ -447,13 +467,14 @@ export async function ensureTrackWithReason(track) {
     let sawAgeBlock = false;
     let sawBotCheck = false;
     let sawTimeout = false;
+    let relaxedFormat = false;
 
     for (const client of candidateClients()) {
       const t0 = Date.now();
       const { code, err, timedOut } = await run([
         ...extraArgs(),
         ...clientArgs(client),
-        '-f', 'bestaudio[ext=webm]/bestaudio/best',
+        '-f', relaxedFormat ? 'bestaudio/best' : 'bestaudio[ext=webm]/bestaudio/best',
         '-o', path.join(CACHE_DIR, '%(id)s.%(ext)s'),
         `https://www.youtube.com/watch?v=${id}`,
       ], { timeout: DOWNLOAD_TIMEOUT_MS });
@@ -484,6 +505,9 @@ export async function ensureTrackWithReason(track) {
         lastReason = classifyYtDlpError(err, code);
         if (isAgeRestricted(err)) sawAgeBlock = true;
         if (isBotCheck(err)) sawBotCheck = true;
+        if (/requested format|which is not available|format is not available/i.test(err)) {
+          relaxedFormat = true;
+        }
       }
 
       console.error(`[download ${id} via ${client}] ${short(err) || 'без вывода'} || код ${code} (${elapsed}с)`);
