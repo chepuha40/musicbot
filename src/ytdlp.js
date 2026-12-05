@@ -67,7 +67,7 @@ function probeBinary(cmd, args = ['--version']) {
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch {}
       finish(null);
-    }, 8000);
+    }, 25000);
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (d) => { out += d; });
     child.on('error', () => finish(null));

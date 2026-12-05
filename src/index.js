@@ -1,8 +1,8 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import os from 'node:os';
-import { Client, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
-import { MusicManager } from './player.js';
+import { Client, EmbedBuilder, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { MusicManager, pluralTracks } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
 import { cacheStats, jsRuntimeInfo, pruneCache, searchTrackDetailed, videoId, ytDlpInfo } from './ytdlp.js';
 
@@ -56,28 +56,35 @@ async function buildFromHistory(guild) {
   return collectPlaylist(guild, MUSIC_CHANNEL_ID, { alias: ALIAS, limit: HISTORY_LIMIT, size: PLAYLIST_SIZE });
 }
 
-function helpText() {
+function helpPayload() {
   const count = aliasTracks().length;
-  return [
-    `**Команды бота** · плейлист: **${ALIAS}** (${count} треков)`,
-    '',
-    '**Музыка**',
-    '`включи` — зайти в твой войс и играть',
-    `\`включи ${ALIAS}\` — играть плейлист «${ALIAS}»`,
-    '`включи <трек>` или `включи <ссылка>` — играть конкретное',
-    '`скип` / `дальше` — следующий трек',
-    '`стоп` / `выйди` / `выключи` — остановить и выйти',
-    '`очередь` — что играет и что дальше',
-    '',
-    '**Плейлист**',
-    '`собери` / `обнови` — пересобрать из истории канала',
-    '',
-    '**Разное**',
-    '`команды` / `помощь` / `help` — этот список',
-    '`айди` — ID сервера и канала',
-    '',
-    `Слэши: ${commands.map((c) => `/${c.name}`).join(' ')}`,
-  ].join('\n');
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle('Команды бота')
+    .setDescription(`Плейлист по умолчанию: **${ALIAS}** (${pluralTracks(count)})`)
+    .addFields(
+      {
+        name: 'Музыка',
+        value: [
+          '`включи` — зайти в твой войс и играть',
+          `\`включи ${ALIAS}\` — играть плейлист «${ALIAS}»`,
+          '`включи <трек / ссылка>` — играть конкретное',
+          '`скип` / `дальше` — следующий трек',
+          '`стоп` / `выйди` — остановить и выйти',
+          '`очередь` — что играет и что дальше',
+        ].join('\n'),
+      },
+      {
+        name: 'Плейлист и прочее',
+        value: [
+          '`собери` / `обнови` — пересобрать из истории канала',
+          '`команды` / `help` — этот список',
+          '`айди` — ID сервера и канала',
+        ].join('\n'),
+      },
+    )
+    .setFooter({ text: `Слэш-команды: ${commands.map((c) => `/${c.name}`).join(' ')}` });
+  return { content: '', embeds: [embed] };
 }
 
 function cleanQuery(q) {
@@ -148,15 +155,17 @@ async function playFlow({ guild, member, channel, query, respond }) {
     tracks = [found];
   }
 
-  const head = tracks.slice(0, 3).map((t) => `• ${t.title || t.id}`).join('\n');
-  await respond(
-    [
-      note,
-      `Врубаю в **${vc.name}**: ${tracks.length} трек(ов)`,
-      head,
-      tracks.length > 3 ? `…и ещё ${tracks.length - 3}` : '',
-    ].filter(Boolean).join('\n'),
-  );
+  const list = tracks
+    .slice(0, 5)
+    .map((t, idx) => (tracks.length > 1 ? `\`${idx + 1}.\` ${t.title || t.id}` : `**${t.title || t.id}**`))
+    .join('\n');
+  const tail = tracks.length > 5 ? `\n*…и ещё ${pluralTracks(tracks.length - 5)}*` : '';
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setAuthor({ name: `Врубаю в ${vc.name}` })
+    .setDescription(`${list}${tail}`)
+    .setFooter({ text: note || `Добавлено: ${pluralTracks(tracks.length)}` });
+  await respond({ content: '', embeds: [embed] });
 
   await music.play(guild, vc, channel, tracks);
 }
@@ -237,7 +246,7 @@ client.on(Events.MessageCreate, async (msg) => {
     return respond(music.describeQueue(msg.guild.id));
   }
   if (/^(?:[!/])?(?:команды|команда|помощь|помоги|help|\?)$/.test(low)) {
-    return respond(helpText());
+    return respond(helpPayload());
   }
   if (/^(?:[!/])?(?:айди|id)$/.test(low)) {
     return respond(`Guild ID: \`${msg.guild.id}\`\nChannel ID: \`${msg.channel.id}\``);
@@ -284,7 +293,6 @@ client.on(Events.InteractionCreate, async (i) => {
   const respond = (text) => i.followUp({ content: text, ephemeral: false }).catch(() => {});
   try {
     await i.deferReply();
-    await i.editReply('Погнали.');
     if (i.commandName === 'включи') {
       const query = i.options.getString('что') || ALIAS;
       await playFlow({
@@ -292,7 +300,7 @@ client.on(Events.InteractionCreate, async (i) => {
         member: i.member,
         channel: i.channel,
         query,
-        respond: (text) => i.editReply(text).catch(() => {}),
+        respond: (payload) => i.editReply(payload).catch(() => {}),
       });
     } else if (i.commandName === 'скип') {
       music.skip(i.guild.id);
@@ -303,7 +311,7 @@ client.on(Events.InteractionCreate, async (i) => {
     } else if (i.commandName === 'очередь') {
       await i.editReply(music.describeQueue(i.guild.id));
     } else if (i.commandName === 'команды') {
-      await i.editReply(helpText());
+      await i.editReply(helpPayload());
     } else if (i.commandName === 'собрать') {
       await i.editReply('Читаю историю канала...');
       const res = await buildFromHistory(i.guild);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { EmbedBuilder } from 'discord.js';
 import ffmpegPath from 'ffmpeg-static';
 import {
   AudioPlayerStatus,
@@ -25,6 +26,48 @@ const VOLUME = Math.min(1, Math.max(0.05, Number(process.env.VOLUME || 0.8)));
 const IDLE_LEAVE_MS = Number(process.env.IDLE_LEAVE_MIN || 5) * 60_000;
 const MAX_ATTEMPTS_PER_TRACK = 3;
 const OPUS_BITRATE = process.env.OPUS_BITRATE || '96k';
+
+const COLORS = {
+  playing: 0x2ecc71,
+  queue: 0x5865f2,
+  warn: 0xf39c12,
+  muted: 0x747f8d,
+};
+
+export function pluralTracks(n) {
+  const num = Math.abs(Number(n) || 0);
+  const mod100 = num % 100;
+  const mod10 = num % 10;
+  if (mod100 >= 11 && mod100 <= 14) return `${num} треков`;
+  if (mod10 === 1) return `${num} трек`;
+  if (mod10 >= 2 && mod10 <= 4) return `${num} трека`;
+  return `${num} треков`;
+}
+
+function trackLink(track) {
+  const title = track?.title || track?.id || 'без названия';
+  const id = track?.id;
+  return id && /^[A-Za-z0-9_-]{11}$/.test(id)
+    ? `[**${title}**](https://youtu.be/${id})`
+    : `**${title}**`;
+}
+
+function nowPlayingEmbed(track, queueLen, voiceName) {
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.playing)
+    .setAuthor({ name: '▶ Сейчас играет' })
+    .setDescription(trackLink(track));
+  if (track?.id && /^[A-Za-z0-9_-]{11}$/.test(track.id)) {
+    embed.setThumbnail(`https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`);
+  }
+  const left = queueLen ? `В очереди: ${pluralTracks(queueLen)}` : 'Последний трек в очереди';
+  embed.setFooter({ text: voiceName ? `${left} · ${voiceName}` : left });
+  return embed;
+}
+
+function noteEmbed(text, color = COLORS.muted) {
+  return new EmbedBuilder().setColor(color).setDescription(text);
+}
 
 // ffmpeg сам применяет громкость и кодирует в Opus. Так в JS нет ни PCM-громкости, ни opusscript:
 // на хостинге с четвертью ядра именно это давало заикания.
@@ -185,6 +228,7 @@ export class MusicManager {
         seenKeys: new Set(),
         current: null,
         channel: null,
+        voiceName: '',
         connection: null,
         player,
         loop: false,
@@ -204,6 +248,7 @@ export class MusicManager {
   async join(guild, voiceChannel, textChannel) {
     const s = this.state(guild.id);
     if (textChannel) s.channel = textChannel;
+    if (voiceChannel?.name) s.voiceName = voiceChannel.name;
 
     if (s.connection && s.connection.joinConfig.channelId !== voiceChannel.id) {
       try { s.connection.destroy(); } catch {}
@@ -267,7 +312,9 @@ export class MusicManager {
     }
 
     if (!added && !s.current && !s.queue.length) {
-      await this.say(s, 'ℹ Новых треков для добавления не нашлось (все уже в очереди или сыграны).');
+      await this.say(s, {
+        embeds: [noteEmbed('Новых треков для добавления не нашлось (все уже в очереди или сыграны).')],
+      });
       return;
     }
 
@@ -380,10 +427,14 @@ export class MusicManager {
       if (!s.connection) break;
 
       if (!file) {
-        await this.say(
-          s,
-          `⏭ Скипнул **${track.title || track.id}**: ${brief(reason)}. В очереди ещё ${s.queue.length}.`,
-        );
+        await this.say(s, {
+          embeds: [
+            noteEmbed(
+              `⏭ Скипнул **${track.title || track.id}**: ${brief(reason)}.\nВ очереди еще ${pluralTracks(s.queue.length)}.`,
+              COLORS.warn,
+            ),
+          ],
+        });
         continue;
       }
 
@@ -396,19 +447,22 @@ export class MusicManager {
       } catch (e) {
         killProc(s);
         s.current = null;
-        await this.say(
-          s,
-          `⏭ Скипнул **${track.title || track.id}**: ошибка создания аудиоресурса (${brief(e?.message || e)}). В очереди ещё ${s.queue.length}.`,
-        );
+        await this.say(s, {
+          embeds: [
+            noteEmbed(
+              `⏭ Скипнул **${track.title || track.id}**: ошибка аудиопотока (${brief(e?.message || e)}).`,
+              COLORS.warn,
+            ),
+          ],
+        });
         continue;
       }
 
       s.player.play(resource);
       this.schedulePrefetch(s);
-      await this.say(
-        s,
-        `▶ Сейчас играет: **${track.title || track.id}** | В очереди осталось: **${s.queue.length}**`,
-      );
+      await this.say(s, {
+        embeds: [nowPlayingEmbed(track, s.queue.length, s.voiceName)],
+      });
 
       await waitForTrackFinish(s.player, s);
       this.clearPrefetch(s);
@@ -419,13 +473,15 @@ export class MusicManager {
     s.current = null;
     s.seenKeys.clear();
     if (s.connection) {
-      await this.say(s, '⏹ Очередь закончилась.');
+      await this.say(s, {
+        embeds: [noteEmbed('⏹ Очередь закончилась.')],
+      });
     }
   }
 
-  async say(s, text) {
+  async say(s, payload) {
     try {
-      if (s.channel?.isTextBased()) await s.channel.send(text);
+      if (s.channel?.isTextBased()) await s.channel.send(payload);
     } catch {}
   }
 
@@ -478,15 +534,25 @@ export class MusicManager {
 
   describeQueue(guildId) {
     const s = this.states.get(guildId);
-    if (!s || (!s.current && !s.queue.length)) return 'Очередь пустая.';
-    const parts = [];
-    if (s.current) {
-      parts.push(`▶ Сейчас играет: **${s.current.title || s.current.id}**`);
+    if (!s || (!s.current && !s.queue.length)) {
+      return { content: '', embeds: [noteEmbed('Очередь пустая.')] };
     }
-    parts.push(`В очереди: **${s.queue.length}**`);
-    s.queue.slice(0, 10).forEach((t, i) => parts.push(`${i + 1}. ${t.title || t.id}`));
-    if (s.queue.length > 10) parts.push(`…и ещё ${s.queue.length - 10}`);
-    return parts.join('\n');
+    const embed = new EmbedBuilder().setColor(COLORS.queue).setTitle('Очередь воспроизведения');
+    const lines = [];
+    if (s.current) {
+      lines.push(`**Сейчас играет:**\n▶ ${trackLink(s.current)}`);
+    }
+    if (s.queue.length) {
+      const upcoming = s.queue
+        .slice(0, 10)
+        .map((t, i) => `\`${i + 1}.\` ${t.title || t.id}`)
+        .join('\n');
+      lines.push(`**Дальше (${pluralTracks(s.queue.length)}):**\n${upcoming}`);
+      if (s.queue.length > 10) lines.push(`*…и ещё ${pluralTracks(s.queue.length - 10)}*`);
+    }
+    embed.setDescription(lines.join('\n\n'));
+    if (s.voiceName) embed.setFooter({ text: `Канал: ${s.voiceName}` });
+    return { content: '', embeds: [embed] };
   }
 
   scheduleLeave(s, ms = IDLE_LEAVE_MS) {
@@ -500,7 +566,7 @@ export class MusicManager {
       if (s.loop || s.current) return;
       try { s.connection?.destroy(); } catch {}
       s.connection = null;
-      this.say(s, 'Тишина, вышел из канала.');
+      this.say(s, { embeds: [noteEmbed('Тишина, вышел из канала.')] });
     }, ms);
     s.idleTimer.unref?.();
   }
