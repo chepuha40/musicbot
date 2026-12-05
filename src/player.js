@@ -77,7 +77,6 @@ function spawnOpus(file) {
     [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       '-threads', '1',
-      '-probesize', '32k', '-analyzeduration', '0',
       '-i', file,
       '-vn', '-sn', '-dn',
       '-af', `volume=${VOLUME}`,

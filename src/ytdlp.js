@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -178,8 +179,21 @@ async function probeQjs(cmd) {
 
 let jsRuntimePromise = null;
 
-// Для решения n-challenge в контейнере на 256 МБ Node.js (V8) падает с OOM на парсинге player.js.
-// QuickJS (qjs) весит ~1 МБ и ест ~20-40 МБ RAM, поэтому по умолчанию ищем/качаем его в bin/qjs.
+function memLimitMb() {
+  for (const f of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const raw = fs.readFileSync(f, 'utf8').trim();
+      if (!raw || raw === 'max') continue;
+      const mb = Math.round(Number(raw) / 1048576);
+      if (mb > 0 && mb < 1_000_000) return mb;
+    } catch {}
+  }
+  return Math.round(os.totalmem() / 1048576);
+}
+
+// На контейнере >= 400 МБ используем Node.js (V8 с JIT): он решает n-challenge за 2-4с,
+// тогда как QuickJS без JIT на 35% CPU молотит player.js >45с и умирает по таймауту.
+// QuickJS оставляем только для совсем тесных контейнеров (< 400 МБ), где V8 ловит OOM.
 export function resolveJsRuntime(force = false) {
   if (jsRuntimePromise && !force) return jsRuntimePromise;
   jsRuntimePromise = (async () => {
@@ -188,6 +202,11 @@ export function resolveJsRuntime(force = false) {
       return manual === 'none'
         ? { arg: null, label: 'выключен (YTDLP_JS_RUNTIMES=none)' }
         : { arg: manual, label: `${manual} (YTDLP_JS_RUNTIMES)` };
+    }
+
+    const limitMb = memLimitMb();
+    if (limitMb >= 400) {
+      return { arg: `node:${process.execPath}`, label: `node (${process.execPath}, RAM ${limitMb} МБ)` };
     }
 
     const local = path.join(BUNDLED_DIR, qjsName());
@@ -231,7 +250,7 @@ const MAX_FILE_MB = Number(process.env.YTDLP_MAX_FILE_MB || 40);
 
 const UA = '--user-agent';
 // 'default' = не навязывать player_client, пусть yt-dlp выбирает сам (у вас так форматы находились).
-const CLIENTS = (process.env.YTDLP_CLIENTS || 'default,tv,mweb')
+const CLIENTS = (process.env.YTDLP_CLIENTS || 'default,android_vr,mweb')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
@@ -363,7 +382,8 @@ function extraArgs({ withCookies = false } = {}) {
 
 // Дочерний node для n-challenge иначе жрёт всю RAM контейнера и ловит SIGKILL (-9).
 function childEnv() {
-  const heap = process.env.YTDLP_NODE_MAX_OLD_SPACE_MB || '128';
+  const defaultHeap = memLimitMb() >= 400 ? '192' : '128';
+  const heap = process.env.YTDLP_NODE_MAX_OLD_SPACE_MB || defaultHeap;
   return {
     ...process.env,
     NODE_OPTIONS: `--max-old-space-size=${heap}`,
@@ -704,9 +724,12 @@ export async function ensureTrackWithReason(track) {
           '--max-filesize', `${MAX_FILE_MB}M`,
           '-o', path.join(CACHE_DIR, '%(id)s.%(ext)s'),
         ];
-        if (!track.title) dlArgs.push('--print', '%(title)s', '--no-simulate');
+        if (!track.title) dlArgs.push('--print', 'TITLE:%(title)s', '--no-simulate');
         dlArgs.push(`https://www.youtube.com/watch?v=${id}`);
-        const { code, out, err, timedOut } = await run(dlArgs, { timeout: DOWNLOAD_TIMEOUT_MS });
+        const { code, out, err, timedOut } = await run(dlArgs, {
+          timeout: DOWNLOAD_TIMEOUT_MS,
+          needJs: client !== 'android_vr',
+        });
 
         const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
         const file = findCached(id);
@@ -715,7 +738,12 @@ export async function ensureTrackWithReason(track) {
         if (code === 0 && file && fs.existsSync(file) && fs.statSync(file).size > 0) {
           cleanupPartFiles(id);
           if (!track.title) {
-            const printed = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+            const printed = out
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l.startsWith('TITLE:'))
+              ?.slice(6)
+              .trim();
             if (printed) track.title = printed;
           }
           console.log(`[download ${id}] ok via ${tag} (${elapsed}с)`);
