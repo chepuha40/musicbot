@@ -278,8 +278,12 @@ let scBlockedUntil = 0;
 const DIRECT_ENABLED = process.env.YTDLP_STREAM !== '0' && !process.env.YTDLP_PROXY;
 const VR_UA =
   'com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+const WEB_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 let directFailStreak = 0;
 let directCooldownUntil = 0;
+let ytdlpStreamFailStreak = 0;
+let ytdlpStreamCooldownUntil = 0;
 
 export function isDirectStreamActive() {
   return DIRECT_ENABLED && Date.now() >= directCooldownUntil;
@@ -296,6 +300,18 @@ function noteDirectResult(ok) {
     directFailStreak = 0;
     console.warn('[stream] InnerTube 3 раза подряд не отдал поток, пауза 10 мин (работает yt-dlp)');
   }
+}
+
+async function probeStreamUrl(url, userAgent) {
+  const headers = { Range: 'bytes=0-1' };
+  if (userAgent) headers['User-Agent'] = userAgent;
+  const probe = await fetch(url, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(4000),
+  });
+  try { await probe.body?.cancel(); } catch {}
+  return probe.status;
 }
 
 function extractVideoRenderers(node, out, seen, limit) {
@@ -437,8 +453,7 @@ export async function resolveDirectStream(track) {
     const data = await res.json();
     const status = data?.playabilityStatus?.status;
     if (status !== 'OK' || data?.videoDetails?.isLiveContent) {
-      // LOGIN_REQUIRED / age-gate — это особенность конкретного видео, а не поломка клиента.
-      if (status !== 'LOGIN_REQUIRED') noteDirectResult(false);
+      noteDirectResult(false);
       console.log(`[stream ${id}] android_vr: ${status || 'no-status'}, перехожу на yt-dlp`);
       return null;
     }
@@ -450,15 +465,10 @@ export async function resolveDirectStream(track) {
     }
 
     // Быстрая проверка, что CDN реально отдает байты (а не 403).
-    const probe = await fetch(best.url, {
-      method: 'GET',
-      headers: { 'User-Agent': VR_UA, Range: 'bytes=0-1' },
-      signal: AbortSignal.timeout(4000),
-    });
-    try { await probe.body?.cancel(); } catch {}
-    if (probe.status !== 200 && probe.status !== 206) {
+    const code = await probeStreamUrl(best.url, VR_UA);
+    if (code !== 200 && code !== 206) {
       noteDirectResult(false);
-      console.log(`[stream ${id}] android_vr CDN HTTP ${probe.status}, перехожу на yt-dlp`);
+      console.log(`[stream ${id}] android_vr CDN HTTP ${code}, перехожу на yt-dlp`);
       return null;
     }
 
@@ -469,12 +479,73 @@ export async function resolveDirectStream(track) {
     return {
       source: { url: best.url, userAgent: VR_UA },
       title,
+      fast: true,
     };
   } catch (e) {
     noteDirectResult(false);
     console.log(`[stream ${id}] android_vr ошибка (${e?.message || e}), перехожу на yt-dlp`);
     return null;
   }
+}
+
+// Получаем прямой аудио-URL через yt-dlp без скачивания всего файла на диск:
+// экономит 7-25с ожидания загрузки файла перед стартом ffmpeg.
+export async function resolveYtDlpStream(track) {
+  const id = track?.id;
+  if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+  if (!DIRECT_ENABLED || Date.now() < ytdlpStreamCooldownUntil) return null;
+
+  const withCookies = useCookies();
+  const client = (withCookies ? cookieClients() : candidateClients())[0] || 'default';
+  const t0 = Date.now();
+  const { code, out, err, timedOut } = await run([
+    ...extraArgs({ withCookies }),
+    ...clientArgs(client),
+    '-f', 'bestaudio[protocol=https][ext=webm]/bestaudio[protocol=https]/bestaudio/best',
+    '--print', 'URL:%(url)s',
+    '--print', 'UA:%(http_headers.User-Agent)s',
+    '--print', 'TITLE:%(title)s',
+    `https://www.youtube.com/watch?v=${id}`,
+  ], { timeout: Math.min(DOWNLOAD_TIMEOUT_MS, 25000), needJs: client !== 'android_vr' });
+
+  const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+  if (timedOut || code !== 0) {
+    if (!withCookies && isBotCheck(err) && cookiesAvailable()) preferCookies = true;
+    console.log(`[stream ${id}] yt-dlp -g (${client}) не вышел (${elapsed}с), пробую скачивание`);
+    return null;
+  }
+
+  const lines = out.split(/\r?\n/).map((l) => l.trim());
+  const url = lines.find((l) => l.startsWith('URL:'))?.slice(4).trim();
+  const rawUa = lines.find((l) => l.startsWith('UA:'))?.slice(3).trim();
+  const printedTitle = lines.find((l) => l.startsWith('TITLE:'))?.slice(6).trim();
+  const ua = rawUa && rawUa !== 'NA' ? rawUa : WEB_UA;
+
+  if (!url || !url.startsWith('http')) return null;
+
+  try {
+    const status = await probeStreamUrl(url, ua);
+    if (status !== 200 && status !== 206) {
+      ytdlpStreamFailStreak += 1;
+      if (ytdlpStreamFailStreak >= 3) {
+        ytdlpStreamCooldownUntil = Date.now() + 10 * 60_000;
+        ytdlpStreamFailStreak = 0;
+      }
+      console.log(`[stream ${id}] yt-dlp URL CDN HTTP ${status} (${elapsed}с), пробую скачивание`);
+      return null;
+    }
+  } catch (e) {
+    console.log(`[stream ${id}] yt-dlp URL probe ошибка (${e?.message || e}), пробую скачивание`);
+    return null;
+  }
+
+  ytdlpStreamFailStreak = 0;
+  console.log(`[stream ${id}] ok via yt-dlp (${client}, ${elapsed}с)`);
+  return {
+    source: { url, userAgent: ua },
+    title: track.title || (printedTitle && printedTitle !== 'NA' ? printedTitle : ''),
+    fast: false,
+  };
 }
 // С cookies tv отвечает «page needs to be reloaded», mweb без PO-токена не отдаёт форматы.
 const COOKIE_CLIENTS = (process.env.YTDLP_COOKIE_CLIENTS || 'default,web_safari')
@@ -564,6 +635,7 @@ function extraArgs({ withCookies = false } = {}) {
     '--no-warnings',
     '--no-progress',
     '--no-playlist',
+    '--force-ipv4',
     '--retries', '1',
     '--socket-timeout', '10',
   ];

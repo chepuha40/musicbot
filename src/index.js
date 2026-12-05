@@ -4,7 +4,7 @@ import os from 'node:os';
 import { Client, EmbedBuilder, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager, pluralTracks } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, jsRuntimeInfo, pruneCache, searchTrackDetailed, videoId, ytDlpInfo } from './ytdlp.js';
+import { cacheStats, isDirectStreamActive, jsRuntimeInfo, pruneCache, searchTrackDetailed, videoId, ytDlpInfo } from './ytdlp.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -198,15 +198,19 @@ client.once(Events.ClientReady, async (c) => {
   console.log(`Триггер: "включи ${ALIAS}", алиас: ${ALIAS}, канал истории: ${MUSIC_CHANNEL_ID || 'нет'}`);
   pruneCache();
   console.log(`Кэш: ${JSON.stringify(cacheStats())}`);
-  const bin = await ytDlpInfo();
+  const [bin, js] = await Promise.all([
+    ytDlpInfo(),
+    jsRuntimeInfo(),
+    registerCommands().catch((e) => console.error('[commands]', e?.message || e)),
+  ]);
   console.log(
     bin.path
       ? `yt-dlp: ${bin.version} (${bin.source}: ${bin.path})`
       : 'yt-dlp: НЕ НАЙДЕН, поиск и скачивание не будут работать',
   );
   if (!bin.path) console.error('Поставь yt-dlp на хост или задай YTDLP_PATH в окружении.');
-  const js = await jsRuntimeInfo();
   console.log(`JS-рантайм: ${js.label}`);
+  console.log(`Прямой стрим: ${isDirectStreamActive() ? 'вкл (InnerTube)' : 'выкл (yt-dlp)'}`);
 
   const limitMb = memLimitMb();
   const heapArg = [...process.execArgv, String(process.env.NODE_OPTIONS || '')]
@@ -227,6 +231,8 @@ client.once(Events.ClientReady, async (c) => {
       console.log(res.error ? `Автосбор не удался: ${res.error}` : `Автосбор: ${res.top?.length || 0} треков`);
     }
   }
+
+  console.log(`[READY] Бот готов к работе (${c.user.tag})`);
 });
 
 client.on(Events.MessageCreate, async (msg) => {
@@ -334,10 +340,6 @@ async function registerCommands() {
     console.log('Слэш-команды зарегистрированы глобально (до часа на распространение)');
   }
 }
-
-client.once(Events.ClientReady, () => {
-  registerCommands().catch((e) => console.error('[commands]', e?.message || e));
-});
 
 process.on('SIGINT', () => {
   console.log('Выхожу...');

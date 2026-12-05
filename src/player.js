@@ -13,7 +13,7 @@ import {
   entersState,
   joinVoiceChannel,
 } from '@discordjs/voice';
-import { ensureTrackWithReason, isDirectStreamActive, resolveDirectStream, searchCandidates } from './ytdlp.js';
+import { ensureTrackWithReason, isDirectStreamActive, resolveDirectStream, resolveYtDlpStream, searchCandidates } from './ytdlp.js';
 import { coreKey, norm, trackDedupKey } from './history.js';
 
 if (ffmpegPath) process.env.FFMPEG_PATH = ffmpegPath;
@@ -347,13 +347,17 @@ export class MusicManager {
   async resolvePlayable(track, id) {
     const fast = await resolveDirectStream({ id, title: track.title });
     if (fast?.source) {
-      return { source: fast.source, title: fast.title || track.title || '', reason: null };
+      return { source: fast.source, title: fast.title || track.title || '', reason: null, fast: Boolean(fast.fast) };
+    }
+    const streamed = await resolveYtDlpStream({ id, title: track.title });
+    if (streamed?.source) {
+      return { source: streamed.source, title: streamed.title || track.title || '', reason: null, fast: false };
     }
     const res = await ensureTrackWithReason({ id, title: track.title });
     if (res.file) {
-      return { source: res.file, title: res.title || track.title || '', reason: null };
+      return { source: res.file, title: res.title || track.title || '', reason: null, fast: false };
     }
-    return { source: null, title: track.title || '', reason: res.reason || 'ошибка скачивания' };
+    return { source: null, title: track.title || '', reason: res.reason || 'ошибка скачивания', fast: false };
   }
 
   async prepareTrack(s, track) {
