@@ -261,13 +261,16 @@ function markClientCooldown(clientKey, reason) {
   console.warn(`[ytdlp] клиент "${clientKey}" на паузе ${Math.round(CLIENT_COOLDOWN_MS / 1000)}с (${reason})`);
 }
 
-// Cookies подмешиваем только когда они реально нужны (возрастные видео):
-// на обычных треках они чаще мешают (SABR для аккаунта, "page needs to be reloaded").
+function resolveCookiesPath() {
+  for (const p of [process.env.YTDLP_COOKIES, COOKIES_FILE, path.resolve('cookies.txt')]) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+// Cookies подмешиваем когда YouTube просит вход (возрастной фильтр или проверка на бота).
 function cookiesAvailable() {
-  return Boolean(
-    (process.env.YTDLP_COOKIES && fs.existsSync(process.env.YTDLP_COOKIES)) ||
-      process.env.YTDLP_BROWSER_COOKIES,
-  );
+  return Boolean(resolveCookiesPath() || process.env.YTDLP_BROWSER_COOKIES);
 }
 
 function extraArgs({ withCookies = false } = {}) {
@@ -281,8 +284,9 @@ function extraArgs({ withCookies = false } = {}) {
   if (process.env.YTDLP_USER_AGENT) args.push(UA, process.env.YTDLP_USER_AGENT);
   if (process.env.YTDLP_PROXY) args.push('--proxy', process.env.YTDLP_PROXY);
   if (withCookies) {
-    if (process.env.YTDLP_COOKIES && fs.existsSync(process.env.YTDLP_COOKIES)) {
-      args.push('--cookies', process.env.YTDLP_COOKIES);
+    const cookiesPath = resolveCookiesPath();
+    if (cookiesPath) {
+      args.push('--cookies', cookiesPath);
     } else if (process.env.YTDLP_BROWSER_COOKIES) {
       args.push('--cookies-from-browser', process.env.YTDLP_BROWSER_COOKIES);
     }
@@ -290,11 +294,14 @@ function extraArgs({ withCookies = false } = {}) {
   if (process.env.YTDLP_EXTRA_ARGS) {
     args.push(...process.env.YTDLP_EXTRA_ARGS.split(' ').filter(Boolean));
   }
-  // JS-движок для n-challenge. На Node-хостинге deno нет, поэтому по умолчанию даём текущий node.
-  // YTDLP_JS_RUNTIMES=none отключает флаг (для старых yt-dlp, которые его не знают).
+  // JS-движок + скрипт решения n-challenge. Без --remote-components ejs:github yt-dlp с node
+  // часто отдаёт только storyboard-картинки (Only images are available for download).
   const jsRuntimes = process.env.YTDLP_JS_RUNTIMES || `node:${process.execPath}`;
-  if (jsRuntimes !== 'none') args.push('--js-runtimes', jsRuntimes);
-  if (process.env.YTDLP_REMOTE_COMPONENTS) {
+  if (jsRuntimes !== 'none') {
+    args.push('--js-runtimes', jsRuntimes);
+    const remote = process.env.YTDLP_REMOTE_COMPONENTS || 'ejs:github';
+    if (remote !== 'none') args.push('--remote-components', remote);
+  } else if (process.env.YTDLP_REMOTE_COMPONENTS && process.env.YTDLP_REMOTE_COMPONENTS !== 'none') {
     args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS);
   }
   return args;
