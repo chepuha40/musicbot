@@ -33,6 +33,7 @@ export function trackDedupKey(track) {
   const titleCore = coreKey(track?.title || '');
   if (titleCore) return `core:${titleCore}`;
   if (track?.id) return `id:${track.id}`;
+  if (track?.url) return `url:${track.url}`;
   return '';
 }
 

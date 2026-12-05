@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -162,6 +163,19 @@ export async function ytDlpInfo() {
   return resolveYtDlp();
 }
 
+export function ytDlpQuickInfo() {
+  if (binaryInfo.path) return binaryInfo;
+  const fromEnv = process.env.YTDLP_PATH;
+  if (fromEnv && fs.existsSync(fromEnv)) {
+    return { path: fromEnv, version: 'lazy', source: 'YTDLP_PATH' };
+  }
+  const local = path.join(BUNDLED_DIR, binaryName());
+  if (fs.existsSync(local)) {
+    return { path: local, version: 'lazy', source: 'bin/' };
+  }
+  return { path: null, version: null, source: null };
+}
+
 const qjsName = () => (process.platform === 'win32' ? 'qjs.exe' : 'qjs');
 
 function qjsReleaseAsset() {
@@ -249,8 +263,8 @@ const CACHE_MAX_MB = Number(process.env.CACHE_MAX_MB || 200);
 const MAX_FILE_MB = Number(process.env.YTDLP_MAX_FILE_MB || 40);
 
 const UA = '--user-agent';
-// 'default' = не навязывать player_client, пусть yt-dlp выбирает сам (у вас так форматы находились).
-const CLIENTS = (process.env.YTDLP_CLIENTS || 'default,android_vr,mweb')
+// 'default' = не навязывать player_client, пусть yt-dlp выбирает сам (android_vr без PO-токена режет форматы).
+const CLIENTS = (process.env.YTDLP_CLIENTS || 'default')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
@@ -276,6 +290,11 @@ let scBlockedUntil = 0;
 // Быстрый прямой поиск и стрим через YouTube InnerTube (без запуска Python yt-dlp и без полного скачивания).
 // Выключается при заданном YTDLP_PROXY (fetch идёт мимо прокси) или YTDLP_STREAM=0.
 const DIRECT_ENABLED = process.env.YTDLP_STREAM !== '0' && !process.env.YTDLP_PROXY;
+const HTTP_PROXY_URL = /^https?:\/\//i.test(String(process.env.YTDLP_PROXY || '').trim())
+  ? String(process.env.YTDLP_PROXY).trim()
+  : '';
+// Стрим по URL из yt-dlp работает и с HTTP-прокси (ffmpeg умеет -http_proxy).
+const YTDLP_STREAM_ENABLED = process.env.YTDLP_STREAM !== '0' && (!process.env.YTDLP_PROXY || Boolean(HTTP_PROXY_URL));
 const VR_UA =
   'com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 const WEB_UA =
@@ -287,6 +306,10 @@ let ytdlpStreamCooldownUntil = 0;
 
 export function isDirectStreamActive() {
   return DIRECT_ENABLED && Date.now() >= directCooldownUntil;
+}
+
+export function isYtDlpStreamActive() {
+  return YTDLP_STREAM_ENABLED && Date.now() >= ytdlpStreamCooldownUntil;
 }
 
 function noteDirectResult(ok) {
@@ -302,9 +325,10 @@ function noteDirectResult(ok) {
   }
 }
 
-async function probeStreamUrl(url, userAgent) {
+async function probeStreamUrl(url, userAgent, referer = '') {
   const headers = { Range: 'bytes=0-1' };
   if (userAgent) headers['User-Agent'] = userAgent;
+  if (referer) headers.Referer = referer;
   const probe = await fetch(url, {
     method: 'GET',
     headers,
@@ -387,11 +411,13 @@ function pickBestAudioFormat(streamingData) {
   if (!formats.length) return null;
 
   const score = (f) => {
-    const isWebm = f.mimeType.includes('webm') ? 1000 : 0;
+    const isWebm = f.mimeType.includes('webm');
+    const isOpus = f.mimeType.includes('opus');
+    const codecScore = isWebm && isOpus ? 2000 : isWebm ? 1000 : 0;
     const br = Number(f.bitrate || 0);
     // Предпочитаем ~128-160 kbps opus: отличное качество и быстрая буферизация.
     const brScore = br > 0 && br <= 192_000 ? br / 1000 : br > 192_000 ? 180 - br / 10000 : 0;
-    return isWebm + brScore;
+    return codecScore + brScore;
   };
   formats.sort((a, b) => score(b) - score(a));
   return formats[0];
@@ -480,9 +506,10 @@ export async function resolveDirectStream(track) {
     noteDirectResult(true);
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
     const title = track.title || data?.videoDetails?.title || '';
-    console.log(`[stream ${id}] ok via android_vr (${elapsed}с)`);
+    const opusWebm = best.mimeType.includes('webm') && best.mimeType.includes('opus');
+    console.log(`[stream ${id}] ok via android_vr (${elapsed}с${opusWebm ? ', opus-copy' : ''})`);
     return {
-      source: { url: best.url, userAgent: VR_UA },
+      source: { url: best.url, userAgent: VR_UA, opusWebm },
       title,
       fast: true,
     };
@@ -495,30 +522,48 @@ export async function resolveDirectStream(track) {
 
 // Получаем прямой аудио-URL через yt-dlp без скачивания всего файла на диск:
 // экономит 7-25с ожидания загрузки файла перед стартом ffmpeg.
-export async function resolveYtDlpStream(track) {
+export async function resolveYtDlpStream(track, { forceCookies = false } = {}) {
   const id = track?.id;
   if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
-  if (!DIRECT_ENABLED || Date.now() < ytdlpStreamCooldownUntil) return null;
+  if (!YTDLP_STREAM_ENABLED || Date.now() < ytdlpStreamCooldownUntil || process.env.YTDLP_HEAVY_FALLBACK === '0') return null;
 
-  const withCookies = useCookies();
+  const withCookies = forceCookies || useCookies();
   const client = (withCookies ? cookieClients() : candidateClients())[0] || 'default';
   const t0 = Date.now();
   const { code, out, err, timedOut } = await run([
     ...extraArgs({ withCookies }),
     ...clientArgs(client),
-    '-f', 'bestaudio[protocol=https][ext=webm]/bestaudio[protocol=https]/bestaudio/best',
+    '-f', 'bestaudio[protocol=https][ext=webm][acodec=opus]/bestaudio[protocol=https][ext=webm]/bestaudio[protocol=https]/bestaudio/best',
     '--print', 'URL:%(url)s',
     '--print', 'UA:%(http_headers.User-Agent)s',
     '--print', 'TITLE:%(title)s',
+    '--print', 'EXT:%(ext)s',
+    '--print', 'ACODEC:%(acodec)s',
     `https://www.youtube.com/watch?v=${id}`,
   ], { timeout: Math.min(DOWNLOAD_TIMEOUT_MS, 25000), needJs: client !== 'android_vr' });
 
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   if (timedOut || code !== 0) {
-    if (!withCookies && isBotCheck(err) && cookiesAvailable()) preferCookies = true;
+    const needsCookies = isBotCheck(err) || isAgeRestricted(err) || /http error 403|403 forbidden/i.test(err);
+    if (!withCookies && needsCookies && cookiesAvailable()) {
+      if (!preferCookies && !isAgeRestricted(err)) {
+        console.log('[ytdlp] YouTube просит вход/403, дальше все запросы идут с cookies');
+      }
+      if (!isAgeRestricted(err)) preferCookies = true;
+      return resolveYtDlpStream(track, { forceCookies: true });
+    }
     if (isVideoUnavailable(err)) {
       console.log(`[stream ${id}] yt-dlp -g (${client}): видео недоступно (${elapsed}с)`);
       return { source: null, fatalReason: 'видео недоступно или удалено' };
+    }
+    if (timedOut) {
+      console.log(`[stream ${id}] yt-dlp -g (${client}): таймаут (${elapsed}с), пропускаю скачивание`);
+      return { source: null, fatalReason: `таймаут yt-dlp (${elapsed}с)` };
+    }
+    if ((isBotCheck(err) || isAgeRestricted(err)) && !cookiesAvailable()) {
+      const reason = classifyYtDlpError(err, code);
+      console.log(`[stream ${id}] yt-dlp -g (${client}): ${reason} (${elapsed}с)`);
+      return { source: null, fatalReason: reason };
     }
     console.log(`[stream ${id}] yt-dlp -g (${client}) не вышел (${elapsed}с), пробую скачивание`);
     return null;
@@ -528,30 +573,42 @@ export async function resolveYtDlpStream(track) {
   const url = lines.find((l) => l.startsWith('URL:'))?.slice(4).trim();
   const rawUa = lines.find((l) => l.startsWith('UA:'))?.slice(3).trim();
   const printedTitle = lines.find((l) => l.startsWith('TITLE:'))?.slice(6).trim();
+  const ext = lines.find((l) => l.startsWith('EXT:'))?.slice(4).trim().toLowerCase();
+  const acodec = lines.find((l) => l.startsWith('ACODEC:'))?.slice(7).trim().toLowerCase();
   const ua = rawUa && rawUa !== 'NA' ? rawUa : WEB_UA;
+  const opusWebm = ext === 'webm' && acodec.includes('opus');
 
   if (!url || !url.startsWith('http')) return null;
 
+  let streamProxy = '';
   try {
     const status = await probeStreamUrl(url, ua);
     if (status !== 200 && status !== 206) {
-      ytdlpStreamFailStreak += 1;
-      if (ytdlpStreamFailStreak >= 3) {
-        ytdlpStreamCooldownUntil = Date.now() + 10 * 60_000;
-        ytdlpStreamFailStreak = 0;
+      if (HTTP_PROXY_URL) {
+        streamProxy = HTTP_PROXY_URL;
+      } else {
+        ytdlpStreamFailStreak += 1;
+        if (ytdlpStreamFailStreak >= 3) {
+          ytdlpStreamCooldownUntil = Date.now() + 10 * 60_000;
+          ytdlpStreamFailStreak = 0;
+        }
+        console.log(`[stream ${id}] yt-dlp URL CDN HTTP ${status} (${elapsed}с), пробую скачивание`);
+        return null;
       }
-      console.log(`[stream ${id}] yt-dlp URL CDN HTTP ${status} (${elapsed}с), пробую скачивание`);
-      return null;
     }
   } catch (e) {
-    console.log(`[stream ${id}] yt-dlp URL probe ошибка (${e?.message || e}), пробую скачивание`);
-    return null;
+    if (HTTP_PROXY_URL) {
+      streamProxy = HTTP_PROXY_URL;
+    } else {
+      console.log(`[stream ${id}] yt-dlp URL probe ошибка (${e?.message || e}), пробую скачивание`);
+      return null;
+    }
   }
 
   ytdlpStreamFailStreak = 0;
-  console.log(`[stream ${id}] ok via yt-dlp (${client}, ${elapsed}с)`);
+  console.log(`[stream ${id}] ok via yt-dlp (${client}${withCookies ? '+cookies' : ''}, ${elapsed}с${opusWebm ? ', opus-copy' : ''}${streamProxy ? ', proxy' : ''})`);
   return {
-    source: { url, userAgent: ua },
+    source: { url, userAgent: ua, opusWebm, ...(streamProxy ? { proxy: streamProxy } : {}) },
     title: track.title || (printedTitle && printedTitle !== 'NA' ? printedTitle : ''),
     fast: false,
   };
@@ -582,7 +639,7 @@ function isAgeRestricted(text) {
 
 function isJscFailure(text) {
   const s = String(text || '');
-  return /error running node process|returncode: -9|n challenge solving failed|signature solving failed|js runtime|ejs|heap out of memory/i.test(s);
+  return /error running (?:node|deno|quickjs) process|returncode: -9|n challenge solving failed|signature solving failed|\[jsc|heap out of memory/i.test(s);
 }
 
 function isBotCheck(text) {
@@ -600,7 +657,8 @@ function isVideoUnavailable(text) {
 export function classifyYtDlpError(text, code) {
   const s = String(text || '');
   if (/YTDLP_MISSING/.test(s)) return 'yt-dlp не установлен на хосте';
-  if (isJscFailure(s)) return 'не хватает RAM на JS-движок yt-dlp (n-challenge)';
+  if (/returncode: -9|heap out of memory/i.test(s)) return 'не хватает RAM на JS-движок yt-dlp (n-challenge)';
+  if (isJscFailure(s)) return 'ошибка JS-решателя yt-dlp (n-challenge, нужно обновить yt-dlp)';
   if (isAgeRestricted(s)) return 'возрастной фильтр YouTube, нужны cookies';
   if (isBotCheck(s)) return 'YouTube просит подтвердить, что не бот: нужны cookies (YTDLP_COOKIES_B64 или YTDLP_COOKIES)';
   if (/http error 429|too many requests/i.test(s)) return 'YouTube временно режет запросы (429)';
@@ -645,17 +703,16 @@ function cookiesAvailable() {
   return Boolean(resolveCookiesPath() || process.env.YTDLP_BROWSER_COOKIES);
 }
 
-function extraArgs({ withCookies = false } = {}) {
+export function extraArgs({ withCookies = false, useProxy = true, noPlaylist = true } = {}) {
   const args = [
-    '--no-warnings',
     '--no-progress',
-    '--no-playlist',
+    ...(noPlaylist ? ['--no-playlist'] : []),
     '--force-ipv4',
     '--retries', '1',
     '--socket-timeout', '10',
   ];
   if (process.env.YTDLP_USER_AGENT) args.push(UA, process.env.YTDLP_USER_AGENT);
-  if (process.env.YTDLP_PROXY) args.push('--proxy', process.env.YTDLP_PROXY);
+  if (useProxy && process.env.YTDLP_PROXY) args.push('--proxy', process.env.YTDLP_PROXY);
   if (withCookies) {
     const cookiesPath = resolveCookiesPath();
     if (cookiesPath) {
@@ -692,7 +749,8 @@ export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS, needJs = true }
   if (needJs && !finalArgs.includes('--js-runtimes')) {
     const js = await resolveJsRuntime();
     if (js.arg) {
-      finalArgs.push('--js-runtimes', js.arg);
+      // Сбрасываем дефолтный deno, чтобы yt-dlp не тратил ~1-1.5с на пробу второго JS-рантайма.
+      finalArgs.push('--no-js-runtimes', '--js-runtimes', js.arg);
       const remote = process.env.YTDLP_REMOTE_COMPONENTS || 'ejs:github';
       if (remote !== 'none' && !finalArgs.includes('--remote-components')) {
         finalArgs.push('--remote-components', remote);
@@ -992,6 +1050,10 @@ export async function ensureTrackWithReason(track) {
     return { file: cached, reason: null, title };
   }
 
+  if (process.env.YTDLP_HEAVY_FALLBACK === '0') {
+    return { file: null, reason: 'тяжёлый yt-dlp отключён (YTDLP_HEAVY_FALLBACK=0)' };
+  }
+
   if (inFlight.has(id)) return inFlight.get(id);
 
   const job = (async () => {
@@ -1001,6 +1063,7 @@ export async function ensureTrackWithReason(track) {
     let lastReason = 'не удалось скачать';
     let sawAgeBlock = false;
     let sawBotCheck = false;
+    let sawForbidden = false;
     let sawTimeout = false;
     let relaxedFormat = false;
 
@@ -1067,6 +1130,7 @@ export async function ensureTrackWithReason(track) {
           lastReason = classifyYtDlpError(err, code);
           if (isAgeRestricted(err)) sawAgeBlock = true;
           if (isBotCheck(err)) sawBotCheck = true;
+          if (/http error 403|403 forbidden/i.test(err)) sawForbidden = true;
           if (/requested format|which is not available|format is not available/i.test(err)) {
             relaxedFormat = true;
           }
@@ -1074,8 +1138,8 @@ export async function ensureTrackWithReason(track) {
 
         console.error(`[download ${id} via ${tag}] ${short(err) || 'без вывода'} || код ${code} (${elapsed}с)`);
         if (isVideoUnavailable(err)) return 'unavailable';
-        // Возрастной фильтр и проверка на бота не зависят от клиента: без cookies остальных не гоняем.
-        if (!withCookies && (sawAgeBlock || sawBotCheck)) break;
+        // Возрастной фильтр, проверка на бота и 403 без cookies: остальных без cookies не гоняем.
+        if (!withCookies && (sawAgeBlock || sawBotCheck || sawForbidden)) break;
       }
       return null;
     };
@@ -1085,15 +1149,20 @@ export async function ensureTrackWithReason(track) {
       if (ok === 'too-big' || ok === 'unavailable') return { file: null, reason: lastReason };
       if (ok) return ok;
     }
-    if ((sawAgeBlock || sawBotCheck) && cookiesAvailable() && !passes.includes(true)) {
-      if (sawBotCheck) {
+    if ((sawAgeBlock || sawBotCheck || sawForbidden) && cookiesAvailable() && !passes.includes(true)) {
+      if (sawBotCheck || sawForbidden) {
         // IP хостинга помечен: дальше сразу с cookies, чтобы не терять секунды на каждом треке.
-        if (!preferCookies) console.log('[ytdlp] YouTube просит вход, дальше все запросы идут с cookies');
+        if (!preferCookies) console.log('[ytdlp] YouTube просит вход/403, дальше все запросы идут с cookies');
         preferCookies = true;
       }
-      console.log(`[download ${id}] ${sawBotCheck ? 'проверка на бота' : 'возрастной фильтр'}, повторяю с cookies`);
+      const trigger = sawBotCheck ? 'проверка на бота' : sawForbidden ? 'HTTP 403' : 'возрастной фильтр';
+      console.log(`[download ${id}] ${trigger}, повторяю с cookies`);
+      sawAgeBlock = false;
+      sawBotCheck = false;
+      sawForbidden = false;
+      sawTimeout = false;
       const ok = await runPass(true);
-      if (ok === 'too-big') return { file: null, reason: lastReason };
+      if (ok === 'too-big' || ok === 'unavailable') return { file: null, reason: lastReason };
       if (ok) return ok;
     } else if ((sawAgeBlock || sawBotCheck) && !cookiesAvailable()) {
       console.error(`[download ${id}] YouTube просит cookies, а они не заданы (YTDLP_COOKIES_B64 / YTDLP_COOKIES)`);
@@ -1135,6 +1204,220 @@ export async function ensureTrackWithReason(track) {
 export async function ensureTrack(track) {
   const res = await ensureTrackWithReason(track);
   return res.file;
+}
+
+export function externalCacheId(url) {
+  return `ext_${crypto.createHash('sha1').update(String(url || '')).digest('hex').slice(0, 12)}`;
+}
+
+// Стрим внешнего URL (SoundCloud, Bandcamp, Twitch, VK и др.) через yt-dlp без скачивания.
+export async function resolveExternalStream(url, { title = '' } = {}) {
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  const cacheId = externalCacheId(url);
+  const cached = findCached(cacheId);
+  if (cached && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
+    touch(cached);
+    let savedTitle = title;
+    if (!savedTitle) {
+      try {
+        savedTitle = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, `${cacheId}.json`), 'utf8')).title || '';
+      } catch {}
+    }
+    return { source: cached, title: savedTitle, isLive: false };
+  }
+
+  const runAttempt = (useProxy) =>
+    run([
+      ...extraArgs({ withCookies: false, useProxy }),
+      '-f', 'bestaudio[ext=webm][acodec=opus]/bestaudio/best',
+      '--print', 'URL:%(url)s',
+      '--print', 'UA:%(http_headers.User-Agent)s',
+      '--print', 'REF:%(http_headers.Referer)s',
+      '--print', 'TITLE:%(title)s',
+      '--print', 'EXT:%(ext)s',
+      '--print', 'ACODEC:%(acodec)s',
+      '--print', 'PROTO:%(protocol)s',
+      '--print', 'LIVE:%(is_live)s',
+      '--',
+      url,
+    ], { timeout: Math.min(DOWNLOAD_TIMEOUT_MS, 25000), needJs: false });
+
+  const t0 = Date.now();
+  let res = await runAttempt(true);
+  if ((res.timedOut || res.code !== 0) && process.env.YTDLP_PROXY) {
+    const direct = await runAttempt(false);
+    if (!direct.timedOut && direct.code === 0) res = direct;
+  }
+
+  const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+  if (res.timedOut || res.code !== 0) {
+    console.log(`[ext-stream] yt-dlp не отдал поток (${elapsed}с): ${short(res.err) || 'код ' + res.code}`);
+    return null;
+  }
+
+  const lines = res.out.split(/\r?\n/).map((l) => l.trim());
+  const pick = (prefix) => {
+    const v = lines.find((l) => l.startsWith(prefix))?.slice(prefix.length).trim() || '';
+    return v && v !== 'NA' && v !== 'None' ? v : '';
+  };
+
+  const streamUrl = pick('URL:');
+  if (!streamUrl || !/^https?:\/\//i.test(streamUrl)) return null;
+
+  const ua = pick('UA:') || WEB_UA;
+  const referer = pick('REF:');
+  const printedTitle = pick('TITLE:');
+  const ext = pick('EXT:').toLowerCase();
+  const acodec = pick('ACODEC:').toLowerCase();
+  const proto = pick('PROTO:').toLowerCase();
+  const isLive = pick('LIVE:').toLowerCase() === 'true';
+  const isHls = isLive || proto.includes('m3u8') || ext === 'm3u8' || /\.m3u8(?:$|\?)/i.test(streamUrl);
+  const opusWebm = !isHls && ext === 'webm' && acodec.includes('opus');
+
+  if (!isHls) {
+    try {
+      const status = await probeStreamUrl(streamUrl, ua, referer);
+      if (status !== 200 && status !== 206) {
+        console.log(`[ext-stream] CDN HTTP ${status} (${elapsed}с), пробую скачать`);
+        return null;
+      }
+    } catch (e) {
+      console.log(`[ext-stream] probe ошибка (${e?.message || e}), пробую скачать`);
+      return null;
+    }
+  }
+
+  console.log(`[ext-stream] ok (${elapsed}с${isLive ? ', live' : opusWebm ? ', opus-copy' : ''})`);
+  return {
+    source: { url: streamUrl, userAgent: ua, referer, opusWebm },
+    title: title || printedTitle,
+    isLive,
+  };
+}
+
+// Запасное скачивание внешнего URL (SoundCloud, Bandcamp, VK и др.) в кэш под хэш-ID.
+export async function downloadExternalTrack(url, { title = '' } = {}) {
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return { file: null, title, reason: 'некорректная ссылка' };
+  }
+  const cacheId = externalCacheId(url);
+  const cached = findCached(cacheId);
+  if (cached && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
+    touch(cached);
+    let savedTitle = title;
+    if (!savedTitle) {
+      try {
+        savedTitle = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, `${cacheId}.json`), 'utf8')).title || '';
+      } catch {}
+    }
+    return { file: cached, title: savedTitle, reason: null };
+  }
+
+  if (inFlight.has(cacheId)) return inFlight.get(cacheId);
+
+  const job = (async () => {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    pruneCache({ targetMb: CACHE_MAX_MB - MAX_FILE_MB });
+
+    const runAttempt = (useProxy) => {
+      const dlArgs = [
+        ...extraArgs({ withCookies: false, useProxy }),
+        '-f', 'bestaudio[ext=webm]/bestaudio/best',
+        '--concurrent-fragments', '4',
+        '--max-filesize', `${MAX_FILE_MB}M`,
+        '-o', path.join(CACHE_DIR, `${cacheId}.%(ext)s`),
+      ];
+      if (!title) dlArgs.push('--print', 'TITLE:%(title)s', '--no-simulate');
+      dlArgs.push('--', url);
+      return run(dlArgs, { timeout: DOWNLOAD_TIMEOUT_MS, needJs: false });
+    };
+
+    const t0 = Date.now();
+    let res = await runAttempt(true);
+    let file = findCached(cacheId);
+    if ((res.code !== 0 || !file) && process.env.YTDLP_PROXY) {
+      cleanupPartFiles(cacheId);
+      const direct = await runAttempt(false);
+      const directFile = findCached(cacheId);
+      if (direct.code === 0 && directFile) {
+        res = direct;
+        file = directFile;
+      }
+    }
+
+    const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+    if (res.code === 0 && file && fs.existsSync(file) && fs.statSync(file).size > 0) {
+      cleanupPartFiles(cacheId);
+      let finalTitle = title;
+      if (!finalTitle) {
+        const printed = res.out
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.startsWith('TITLE:'))
+          ?.slice(6)
+          .trim();
+        if (printed && printed !== 'NA') finalTitle = printed;
+      }
+      console.log(`[ext-download ${cacheId}] ok (${elapsed}с)`);
+      pruneCache({ keepId: cacheId });
+      if (finalTitle) {
+        try {
+          fs.writeFileSync(
+            path.join(CACHE_DIR, `${cacheId}.json`),
+            JSON.stringify({ id: cacheId, title: finalTitle, url }),
+            'utf8',
+          );
+        } catch {}
+      }
+      return { file, title: finalTitle, reason: null };
+    }
+
+    cleanupPartFiles(cacheId);
+    if (/larger than max-filesize/i.test(`${res.out}\n${res.err}`)) {
+      return { file: null, title, reason: `трек больше ${MAX_FILE_MB} МБ` };
+    }
+    const reason = res.timedOut ? `таймаут скачивания (${elapsed}с)` : classifyYtDlpError(res.err, res.code);
+    console.error(`[ext-download ${cacheId}] ${short(res.err) || 'без вывода'} || код ${res.code} (${elapsed}с)`);
+    return { file: null, title, reason };
+  })().finally(() => inFlight.delete(cacheId));
+
+  inFlight.set(cacheId, job);
+  return job;
+}
+
+// Фоновый прогрев yt-dlp + кэша YouTube player.js / EJS сразу после старта бота.
+// Не скачивает аудио, не блокирует команды и убирает 10-14с холодного старта на первом треке.
+let warmedUp = false;
+export async function warmupYtDlp(sampleId = '') {
+  if (warmedUp || process.env.YTDLP_WARMUP === '0' || inFlight.size > 0) return false;
+  warmedUp = true;
+  const id = /^[A-Za-z0-9_-]{11}$/.test(String(sampleId || '')) ? sampleId : 'dQw4w9WgXcQ';
+  const t0 = Date.now();
+  const runWarm = (withCookies) =>
+    run([
+      ...extraArgs({ withCookies }),
+      '-f', 'bestaudio/best',
+      '--simulate',
+      `https://www.youtube.com/watch?v=${id}`,
+    ], { timeout: 25000, needJs: true });
+
+  let res = await runWarm(useCookies());
+  if (
+    res.code !== 0 &&
+    !useCookies() &&
+    cookiesAvailable() &&
+    (isBotCheck(res.err) || /http error 403|403 forbidden/i.test(res.err))
+  ) {
+    preferCookies = true;
+    res = await runWarm(true);
+  }
+  const sec = ((Date.now() - t0) / 1000).toFixed(1);
+  if (res.code === 0) {
+    console.log(`[warmup] yt-dlp и JS-решатель прогреты (${sec}с${preferCookies ? ', cookies вкл' : ''})`);
+    return true;
+  }
+  console.log(`[warmup] прогрев завершился с кодом ${res.code} (${sec}с)`);
+  return false;
 }
 
 export function cacheStats() {

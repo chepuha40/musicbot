@@ -6,7 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node --max-old-space-size=96 src/index.js",
-    "check": "node --check src/index.js && node --check src/player.js && node --check src/ytdlp.js && node --check src/history.js",
+    "check": "node --check src/index.js && node --check src/player.js && node --check src/ytdlp.js && node --check src/history.js && node --check src/sources.js",
     "selftest": "node scripts/selftest.js",
     "postinstall": "node scripts/postinstall.js"
   },

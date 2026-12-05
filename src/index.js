@@ -2,9 +2,10 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import os from 'node:os';
 import { Client, EmbedBuilder, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
-import { MusicManager, pluralTracks, shuffleTracks } from './player.js';
+import { MusicManager, OPUS_PASSTHROUGH, pluralTracks, shuffleTracks } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, isDirectStreamActive, jsRuntimeInfo, pruneCache, searchTrackDetailed, videoId, ytDlpInfo } from './ytdlp.js';
+import { cacheStats, isDirectStreamActive, isYtDlpStreamActive, jsRuntimeInfo, pruneCache, searchTrackDetailed, warmupYtDlp, ytDlpInfo, ytDlpQuickInfo } from './ytdlp.js';
+import { extractHttpUrl, resolveUrl } from './sources.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -66,9 +67,9 @@ function helpPayload() {
       {
         name: 'Музыка',
         value: [
-          '`включи` — зайти в твой войс и играть',
+          '`включи` / `вруби` — зайти в твой войс и играть',
           `\`включи ${ALIAS}\` — играть плейлист «${ALIAS}»`,
-          '`включи <трек / ссылка>` — играть конкретное',
+          '`включи <трек / ссылка>` — YouTube (+ плейлисты), Spotify, Яндекс Музыка, SoundCloud, Twitch и др.',
           '`скип` / `дальше` — следующий трек',
           '`рандом` / `перемешай` — перемешать очередь (или включить плейлист вперемешку)',
           '`стоп` / `выйди` — остановить и выйти',
@@ -107,17 +108,22 @@ const SHUFFLE_CMD_RE = /^(?:[!/])?(?:рандом|перемешай|перем�
 const SHUFFLE_TOKEN_RE = /(?:^|\s)(?:рандом\S*|перемеша\S*|вперемешку|шафл|микс|shuffle)(?=\s|$)/g;
 
 function extractShuffleQuery(query) {
-  const normalized = norm(query);
+  const raw = String(query || '').trim();
+  const normalized = norm(raw);
   if (!SHUFFLE_TOKEN_RE.test(normalized)) {
     SHUFFLE_TOKEN_RE.lastIndex = 0;
-    return { query, shuffle: false };
+    return { query: raw, shuffle: false };
   }
   SHUFFLE_TOKEN_RE.lastIndex = 0;
-  const rest = normalized.replace(SHUFFLE_TOKEN_RE, ' ').replace(/\s+/g, ' ').trim();
-  if (!rest || isAliasQuery(rest)) {
-    return { query: rest || ALIAS, shuffle: true };
+  // Сохраняем регистр исходной строки (важно для YouTube/Spotify ID в ссылках).
+  const restOriginal = raw
+    .replace(/(?:^|\s)(?:рандом\S*|перемеша\S*|вперемешку|шафл|микс|shuffle)(?=\s|$)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!restOriginal || isAliasQuery(restOriginal) || extractHttpUrl(restOriginal)) {
+    return { query: restOriginal || ALIAS, shuffle: true };
   }
-  return { query, shuffle: false };
+  return { query: raw, shuffle: false };
 }
 
 function say(channel, text) {
@@ -156,25 +162,27 @@ async function playFlow({ guild, member, channel, query, shuffle = false, respon
 
   if (!tracks.length) {
     const q = effectiveQuery || ALIAS;
-    let found = null;
-    let failReason = null;
-    const directId = videoId(q);
-    if (directId) {
-      found = { id: directId, title: '' };
+    const directUrl = extractHttpUrl(q);
+    if (directUrl) {
+      const resolved = await resolveUrl(directUrl);
+      if (!resolved?.tracks?.length) {
+        await respond(`Не удалось открыть ссылку: ${resolved?.error || 'неподдерживаемый источник'}.`);
+        return;
+      }
+      tracks = resolved.tracks;
+      if (resolved.label) note = resolved.label;
     } else {
       const res = await searchTrackDetailed(q);
-      found = res.track;
-      failReason = res.reason;
+      if (!res.track) {
+        await respond(
+          res.reason
+            ? `Поиск «${q}» не сработал: ${res.reason}.`
+            : `Не нашёл ничего по запросу «${q}».`,
+        );
+        return;
+      }
+      tracks = [res.track];
     }
-    if (!found) {
-      await respond(
-        failReason
-          ? `Поиск «${q}» не сработал: ${failReason}.`
-          : `Не нашёл ничего по запросу «${q}».`,
-      );
-      return;
-    }
-    tracks = [found];
   }
 
   if (shouldShuffle && tracks.length > 1) {
@@ -183,7 +191,7 @@ async function playFlow({ guild, member, channel, query, shuffle = false, respon
 
   const list = tracks
     .slice(0, 5)
-    .map((t, idx) => (tracks.length > 1 ? `\`${idx + 1}.\` ${t.title || t.id}` : `**${t.title || t.id}**`))
+    .map((t, idx) => (tracks.length > 1 ? `\`${idx + 1}.\` ${t.title || t.id || t.url}` : `**${t.title || t.id || t.url}**`))
     .join('\n');
   const tail = tracks.length > 5 ? `\n*…и ещё ${pluralTracks(tracks.length - 5)}*` : '';
   const embed = new EmbedBuilder()
@@ -193,16 +201,17 @@ async function playFlow({ guild, member, channel, query, shuffle = false, respon
     })
     .setDescription(`${list}${tail}`)
     .setFooter({ text: note || `Добавлено: ${pluralTracks(tracks.length)}` });
-  await respond({ content: '', embeds: [embed] });
-
-  await music.play(guild, vc, channel, tracks);
+  await Promise.all([
+    respond({ content: '', embeds: [embed] }),
+    music.play(guild, vc, channel, tracks),
+  ]);
 }
 
 async function shuffleFlow({ guild, member, channel, respond }) {
   const res = music.shuffle(guild.id);
   if (res.status === 'shuffled') {
     const list = res.preview
-      .map((t, idx) => `\`${idx + 1}.\` ${t.title || t.id}`)
+      .map((t, idx) => `\`${idx + 1}.\` ${t.title || t.id || t.url}`)
       .join('\n');
     const tail = res.count > res.preview.length ? `\n*…и ещё ${pluralTracks(res.count - res.preview.length)}*` : '';
     const embed = new EmbedBuilder()
@@ -265,19 +274,27 @@ client.once(Events.ClientReady, async (c) => {
   console.log(`Триггер: "включи ${ALIAS}", алиас: ${ALIAS}, канал истории: ${MUSIC_CHANNEL_ID || 'нет'}`);
   pruneCache();
   console.log(`Кэш: ${JSON.stringify(cacheStats())}`);
+  const directActive = isDirectStreamActive();
   const [bin, js] = await Promise.all([
-    ytDlpInfo(),
-    jsRuntimeInfo(),
+    directActive ? Promise.resolve(ytDlpQuickInfo()) : ytDlpInfo(),
+    directActive ? Promise.resolve({ label: 'ленивая проверка' }) : jsRuntimeInfo(),
     registerCommands().catch((e) => console.error('[commands]', e?.message || e)),
   ]);
   console.log(
     bin.path
       ? `yt-dlp: ${bin.version} (${bin.source}: ${bin.path})`
-      : 'yt-dlp: НЕ НАЙДЕН, поиск и скачивание не будут работать',
+      : directActive
+        ? 'yt-dlp: резерв (проверится при необходимости)'
+        : 'yt-dlp: НЕ НАЙДЕН, поиск и скачивание не будут работать',
   );
-  if (!bin.path) console.error('Поставь yt-dlp на хост или задай YTDLP_PATH в окружении.');
+  if (!bin.path && !directActive) console.error('Поставь yt-dlp на хост или задай YTDLP_PATH в окружении.');
   console.log(`JS-рантайм: ${js.label}`);
-  console.log(`Прямой стрим: ${isDirectStreamActive() ? 'вкл (InnerTube)' : 'выкл (yt-dlp)'}`);
+  const streamLabel = directActive
+    ? 'вкл (InnerTube)'
+    : isYtDlpStreamActive()
+      ? 'вкл (yt-dlp стрим)'
+      : 'выкл (yt-dlp кэш)';
+  console.log(`Прямой стрим: ${streamLabel}, Opus passthrough: ${OPUS_PASSTHROUGH ? 'вкл (без перекодирования)' : 'выкл'}`);
 
   const limitMb = memLimitMb();
   const heapArg = [...process.execArgv, String(process.env.NODE_OPTIONS || '')]
@@ -300,6 +317,15 @@ client.once(Events.ClientReady, async (c) => {
   }
 
   console.log(`[READY] Бот готов к работе (${c.user.tag})`);
+
+  // На достаточной RAM греем yt-dlp и EJS-кэш в фоне после запуска, чтобы первый трек не ждал холодный старт.
+  if (!directActive && bin.path && limitMb >= 400 && process.env.YTDLP_WARMUP !== '0') {
+    const sampleId = aliasTracks().find((t) => /^[A-Za-z0-9_-]{11}$/.test(t.id))?.id || '';
+    const timer = setTimeout(() => {
+      warmupYtDlp(sampleId).catch(() => {});
+    }, 1000);
+    timer.unref?.();
+  }
 });
 
 client.on(Events.MessageCreate, async (msg) => {
@@ -338,10 +364,10 @@ client.on(Events.MessageCreate, async (msg) => {
   }
 
   let query = null;
-  const m = raw.match(/^(?:[!/])?(?:включи|вкл|играй|сыграй|play)(?:\s+(.*))?$/i);
+  const m = raw.match(/^(?:[!/])?(?:включи|вкл|вруби|играй|сыграй|play)(?:\s+(.*))?$/i);
   if (m) query = cleanQuery(m[1] || '');
   if (query === null) {
-    const m2 = raw.match(/(?:^|\s)включи(?:\s+(.*))?$/i);
+    const m2 = raw.match(/(?:^|\s)(?:включи|вруби)(?:\s+(.*))?$/i);
     if (m2) query = cleanQuery(m2[1] || '');
   }
   if (query === null) return;
