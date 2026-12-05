@@ -13,7 +13,7 @@ import {
   entersState,
   joinVoiceChannel,
 } from '@discordjs/voice';
-import { ensureTrackWithReason, searchCandidates } from './ytdlp.js';
+import { ensureTrackWithReason, isDirectStreamActive, resolveDirectStream, searchCandidates } from './ytdlp.js';
 import { coreKey, norm, trackDedupKey } from './history.js';
 
 if (ffmpegPath) process.env.FFMPEG_PATH = ffmpegPath;
@@ -71,13 +71,25 @@ function noteEmbed(text, color = COLORS.muted) {
 
 // ffmpeg сам применяет громкость и кодирует в Opus. Так в JS нет ни PCM-громкости, ни opusscript:
 // на хостинге с четвертью ядра именно это давало заикания.
-function spawnOpus(file) {
+function spawnOpus(source) {
+  const isStream = source && typeof source === 'object' && typeof source.url === 'string';
+  const inputArgs = isStream
+    ? [
+        '-reconnect', '1',
+        '-reconnect_streamed', '1',
+        '-reconnect_delay_max', '5',
+        '-rw_timeout', '15000000',
+        ...(source.userAgent ? ['-user_agent', source.userAgent] : []),
+        '-i', source.url,
+      ]
+    : ['-i', source];
+
   const proc = spawn(
     FFMPEG,
     [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       '-threads', '1',
-      '-i', file,
+      ...inputArgs,
       '-vn', '-sn', '-dn',
       '-af', `volume=${VOLUME}`,
       '-ac', '2', '-ar', '48000',
@@ -332,6 +344,18 @@ export class MusicManager {
       });
   }
 
+  async resolvePlayable(track, id) {
+    const fast = await resolveDirectStream({ id, title: track.title });
+    if (fast?.source) {
+      return { source: fast.source, title: fast.title || track.title || '', reason: null };
+    }
+    const res = await ensureTrackWithReason({ id, title: track.title });
+    if (res.file) {
+      return { source: res.file, title: res.title || track.title || '', reason: null };
+    }
+    return { source: null, title: track.title || '', reason: res.reason || 'ошибка скачивания' };
+  }
+
   async prepareTrack(s, track) {
     const triedIds = new Set();
     const label = track.title || track.id || 'без названия';
@@ -342,41 +366,38 @@ export class MusicManager {
     if (initialId) {
       attempts += 1;
       triedIds.add(initialId);
-      const res = await ensureTrackWithReason({ id: initialId, title: track.title });
-      if (res.file) {
+      const res = await this.resolvePlayable(track, initialId);
+      if (res.source) {
         track.id = initialId;
         if (!track.title && res.title) track.title = res.title;
         if (track.title) setCachedId(track.title, initialId);
-        return { file: res.file, reason: null };
+        return { source: res.source, reason: null };
       }
-      lastReason = res.reason || 'ошибка скачивания';
+      lastReason = res.reason;
       if (!track.id) removeCachedId(track.title);
     }
 
     if (s.skipRequested || !s.connection) {
-      return { file: null, reason: 'пропущено' };
+      return { source: null, reason: 'пропущено' };
     }
 
     if (attempts < MAX_ATTEMPTS_PER_TRACK && track.title) {
       const candidates = await searchCandidates(track.title, { limit: 3 });
       for (const cand of candidates) {
-        if (s.skipRequested || !s.connection) return { file: null, reason: 'пропущено' };
+        if (s.skipRequested || !s.connection) return { source: null, reason: 'пропущено' };
         if (attempts >= MAX_ATTEMPTS_PER_TRACK) break;
         if (!cand?.id || triedIds.has(cand.id)) continue;
 
         attempts += 1;
         triedIds.add(cand.id);
-        const res = await ensureTrackWithReason({
-          id: cand.id,
-          title: track.title || cand.title,
-        });
-        if (res.file) {
+        const res = await this.resolvePlayable({ title: track.title || cand.title }, cand.id);
+        if (res.source) {
           track.id = cand.id;
-          if (!track.title && cand.title) track.title = cand.title;
+          if (!track.title && (res.title || cand.title)) track.title = res.title || cand.title;
           if (track.title) setCachedId(track.title, cand.id);
-          return { file: res.file, reason: null };
+          return { source: res.source, reason: null };
         }
-        lastReason = res.reason || 'ошибка скачивания';
+        lastReason = res.reason;
       }
     }
 
@@ -385,27 +406,24 @@ export class MusicManager {
       const lyricsQuery = `${base} lyrics`.trim();
       const altCandidates = await searchCandidates(lyricsQuery, { limit: 2 });
       for (const cand of altCandidates) {
-        if (s.skipRequested || !s.connection) return { file: null, reason: 'пропущено' };
+        if (s.skipRequested || !s.connection) return { source: null, reason: 'пропущено' };
         if (attempts >= MAX_ATTEMPTS_PER_TRACK) break;
         if (!cand?.id || triedIds.has(cand.id)) continue;
 
         attempts += 1;
         triedIds.add(cand.id);
-        const res = await ensureTrackWithReason({
-          id: cand.id,
-          title: track.title || cand.title,
-        });
-        if (res.file) {
+        const res = await this.resolvePlayable({ title: track.title || cand.title }, cand.id);
+        if (res.source) {
           track.id = cand.id;
           if (track.title) setCachedId(track.title, cand.id);
-          return { file: res.file, reason: null };
+          return { source: res.source, reason: null };
         }
-        lastReason = res.reason || 'ошибка скачивания';
+        lastReason = res.reason;
       }
     }
 
     console.warn(`[track skip] "${label}" — попыток: ${attempts}/${MAX_ATTEMPTS_PER_TRACK}, причина: ${lastReason}`);
-    return { file: null, reason: lastReason };
+    return { source: null, reason: lastReason };
   }
 
   async cycle(s) {
@@ -417,7 +435,7 @@ export class MusicManager {
       if (!s.connection) break;
 
       const track = s.queue.shift();
-      const { file, reason } = await this.prepareTrack(s, track);
+      const { source, reason } = await this.prepareTrack(s, track);
 
       if (s.skipRequested) {
         s.skipRequested = false;
@@ -425,7 +443,7 @@ export class MusicManager {
       }
       if (!s.connection) break;
 
-      if (!file) {
+      if (!source) {
         await this.say(s, {
           embeds: [
             noteEmbed(
@@ -440,7 +458,7 @@ export class MusicManager {
       s.current = track;
       let resource;
       try {
-        const proc = spawnOpus(file);
+        const proc = spawnOpus(source);
         s.ffmpeg = proc;
         resource = createAudioResource(proc.stdout, { inputType: StreamType.OggOpus });
       } catch (e) {
@@ -503,6 +521,8 @@ export class MusicManager {
 
   schedulePrefetch(s) {
     this.clearPrefetch(s);
+    // При активном прямом стриме следующий трек и так стартует за ~1с: не грузим CPU фоновым yt-dlp.
+    if (isDirectStreamActive()) return;
     const next = s.queue[0];
     if (!next) return;
     const id = next.id || getCachedId(next.title);

@@ -273,6 +273,209 @@ let lastSearchError = null;
 let preferCookies = process.env.YTDLP_ALWAYS_COOKIES === '1';
 // SoundCloud с IP дата-центра часто отдаёт 403: не дёргаем его на каждом треке.
 let scBlockedUntil = 0;
+// Быстрый прямой поиск и стрим через YouTube InnerTube (без запуска Python yt-dlp и без полного скачивания).
+// Выключается при заданном YTDLP_PROXY (fetch идёт мимо прокси) или YTDLP_STREAM=0.
+const DIRECT_ENABLED = process.env.YTDLP_STREAM !== '0' && !process.env.YTDLP_PROXY;
+const VR_UA =
+  'com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+let directFailStreak = 0;
+let directCooldownUntil = 0;
+
+export function isDirectStreamActive() {
+  return DIRECT_ENABLED && Date.now() >= directCooldownUntil;
+}
+
+function noteDirectResult(ok) {
+  if (ok) {
+    directFailStreak = 0;
+    return;
+  }
+  directFailStreak += 1;
+  if (directFailStreak >= 3) {
+    directCooldownUntil = Date.now() + 10 * 60_000;
+    directFailStreak = 0;
+    console.warn('[stream] InnerTube 3 раза подряд не отдал поток, пауза 10 мин (работает yt-dlp)');
+  }
+}
+
+function extractVideoRenderers(node, out, seen, limit) {
+  if (!node || typeof node !== 'object' || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (out.length >= limit) break;
+      extractVideoRenderers(item, out, seen, limit);
+    }
+    return;
+  }
+  const vr = node.videoRenderer;
+  if (vr && typeof vr.videoId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(vr.videoId) && !seen.has(vr.videoId)) {
+    const title =
+      vr.title?.runs?.map((r) => r.text).join('') ||
+      vr.title?.simpleText ||
+      '';
+    if (title) {
+      seen.add(vr.videoId);
+      out.push({ id: vr.videoId, title: title.trim() });
+      if (out.length >= limit) return;
+    }
+  }
+  for (const val of Object.values(node)) {
+    if (out.length >= limit) break;
+    if (val && typeof val === 'object') extractVideoRenderers(val, out, seen, limit);
+  }
+}
+
+async function innertubeSearch(query, limit = 3) {
+  if (!DIRECT_ENABLED) return [];
+  const t0 = Date.now();
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20260401.01.00',
+            hl: 'ru',
+            gl: 'RU',
+          },
+        },
+        query,
+        params: 'EgIQAQ==',
+      }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const items = [];
+    extractVideoRenderers(data, items, new Set(), limit);
+    if (items.length) {
+      const ms = Date.now() - t0;
+      console.log(`[search "${query}"] ok via innertube (${ms}мс)`);
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function pickBestAudioFormat(streamingData) {
+  const formats = [
+    ...(streamingData?.adaptiveFormats || []),
+    ...(streamingData?.formats || []),
+  ].filter((f) => f && typeof f.url === 'string' && typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/'));
+  if (!formats.length) return null;
+
+  const score = (f) => {
+    const isWebm = f.mimeType.includes('webm') ? 1000 : 0;
+    const br = Number(f.bitrate || 0);
+    // Предпочитаем ~128-160 kbps opus: отличное качество и быстрая буферизация.
+    const brScore = br > 0 && br <= 192_000 ? br / 1000 : br > 192_000 ? 180 - br / 10000 : 0;
+    return isWebm + brScore;
+  };
+  formats.sort((a, b) => score(b) - score(a));
+  return formats[0];
+}
+
+export async function resolveDirectStream(track) {
+  const id = track?.id;
+  if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+
+  // Если уже есть локальный кэш, играем мгновенно с диска.
+  const cached = findCached(id);
+  if (cached && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
+    touch(cached);
+    let title = track.title || '';
+    if (!title) {
+      try {
+        title = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, `${id}.json`), 'utf8')).title || '';
+      } catch {}
+    }
+    return { source: cached, title };
+  }
+
+  if (!isDirectStreamActive()) return null;
+
+  const t0 = Date.now();
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': VR_UA,
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': '1.71.26',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'ANDROID_VR',
+            clientVersion: '1.71.26',
+            deviceMake: 'Oculus',
+            deviceModel: 'Quest 3',
+            androidSdkVersion: 32,
+            osName: 'Android',
+            osVersion: '12L',
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+        videoId: id,
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      noteDirectResult(false);
+      return null;
+    }
+    const data = await res.json();
+    const status = data?.playabilityStatus?.status;
+    if (status !== 'OK' || data?.videoDetails?.isLiveContent) {
+      // LOGIN_REQUIRED / age-gate — это особенность конкретного видео, а не поломка клиента.
+      if (status !== 'LOGIN_REQUIRED') noteDirectResult(false);
+      console.log(`[stream ${id}] android_vr: ${status || 'no-status'}, перехожу на yt-dlp`);
+      return null;
+    }
+    const best = pickBestAudioFormat(data?.streamingData);
+    if (!best?.url) {
+      noteDirectResult(false);
+      console.log(`[stream ${id}] android_vr: нет прямого audio URL, перехожу на yt-dlp`);
+      return null;
+    }
+
+    // Быстрая проверка, что CDN реально отдает байты (а не 403).
+    const probe = await fetch(best.url, {
+      method: 'GET',
+      headers: { 'User-Agent': VR_UA, Range: 'bytes=0-1' },
+      signal: AbortSignal.timeout(4000),
+    });
+    try { await probe.body?.cancel(); } catch {}
+    if (probe.status !== 200 && probe.status !== 206) {
+      noteDirectResult(false);
+      console.log(`[stream ${id}] android_vr CDN HTTP ${probe.status}, перехожу на yt-dlp`);
+      return null;
+    }
+
+    noteDirectResult(true);
+    const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
+    const title = track.title || data?.videoDetails?.title || '';
+    console.log(`[stream ${id}] ok via android_vr (${elapsed}с)`);
+    return {
+      source: { url: best.url, userAgent: VR_UA },
+      title,
+    };
+  } catch (e) {
+    noteDirectResult(false);
+    console.log(`[stream ${id}] android_vr ошибка (${e?.message || e}), перехожу на yt-dlp`);
+    return null;
+  }
+}
 // С cookies tv отвечает «page needs to be reloaded», mweb без PO-токена не отдаёт форматы.
 const COOKIE_CLIENTS = (process.env.YTDLP_COOKIE_CLIENTS || 'default,web_safari')
   .split(',')
@@ -477,6 +680,9 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
     const t = await trackFromUrl(`https://www.youtube.com/watch?v=${direct}`);
     return [t || { id: direct, title: query }];
   }
+
+  const fast = await innertubeSearch(query, limit);
+  if (fast.length) return fast;
 
   const clients = candidateClients();
   let lastReason = 'пустой ответ';
