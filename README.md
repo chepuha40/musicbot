@@ -36,6 +36,7 @@
 - `YTDLP_PROXY=http://127.0.0.1:10809` (у тебя Happ поднимает http-прокси на 10809 — подойдёт);
 - `YTDLP_COOKIES=путь\к\cookies.txt` (экспорт куков из Firefox, если YouTube просит подтвердить, что ты не бот);
 - `YTDLP_EXTRA_ARGS=--extractor-args youtube:player_client=web_safari`.
+- `YTDLP_CLIENTS=tv,mweb` — перебрать конкретные клиенты. По умолчанию `default,tv,mweb`, где `default` значит «не передавать `player_client`» (как запуск без аргументов).
 
 Кэш уже скачанных треков играет независимо от всего этого.
 
@@ -80,7 +81,7 @@ IP дата-центров YouTube часто режет проверкой «Si
 
 yt-dlp для n-challenge запускает отдельный `node`. В контейнере на 256 МБ этот ребёнок может получить SIGKILL (`returncode: -9`), после чего yt-dlp пишет `n challenge solving failed` и `Requested format is not available`. Что делает бот:
 
-- дочернему процессу yt-dlp принудительно ставит маленький heap: `NODE_OPTIONS=--max-old-space-size=64` (меняется через `YTDLP_NODE_MAX_OLD_SPACE_MB`);
+- дочернему процессу yt-dlp принудительно ставит ограниченный heap: `NODE_OPTIONS=--max-old-space-size=128` (меняется через `YTDLP_NODE_MAX_OLD_SPACE_MB`);
 - если формат не нашёлся, повторяет попытку с более мягким `-f bestaudio/best`;
 - в чат отдаёт причину `не хватает RAM на JS-движок yt-dlp (n-challenge)` вместо «не нашёл»;
 - при старте пишет `Память: лимит X МБ, heap Y` и ругается, если heap не задан, а лимит меньше 400 МБ.
@@ -89,7 +90,7 @@ yt-dlp для n-challenge запускает отдельный `node`. В ко�
 
 - `NODE_OPTIONS=--max-old-space-size=160` — ограничивает сам бот, оставляя запас под yt-dlp и ffmpeg;
 - `YTDLP_JS_RUNTIMES=node`;
-- `YTDLP_NODE_MAX_OLD_SPACE_MB=64` (или 48, если всё равно ловит -9);
+- `YTDLP_NODE_MAX_OLD_SPACE_MB=128` (или 96, если всё равно ловит -9);
 - кэш треков держи подальше от памяти: файлы читаются с диска, но ffmpeg на каждый трек ест ещё ~30-50 МБ.
 
 Если после этого всё равно `-9`, значит 256 МБ мало для node + yt-dlp + ffmpeg одновременно: бери тариф с 512 МБ либо играй только из кэша.

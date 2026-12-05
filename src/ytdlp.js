@@ -156,7 +156,8 @@ export async function ytDlpInfo() {
 export const CACHE_DIR = path.resolve(process.env.CACHE_DIR || 'data/cache');
 
 const UA = '--user-agent';
-const CLIENTS = (process.env.YTDLP_CLIENTS || 'tv_embedded,android_vr,web_safari')
+// 'default' = не навязывать player_client, пусть yt-dlp выбирает сам (у вас так форматы находились).
+const CLIENTS = (process.env.YTDLP_CLIENTS || 'default,tv,mweb')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
@@ -164,6 +165,13 @@ const CLIENTS = (process.env.YTDLP_CLIENTS || 'tv_embedded,android_vr,web_safari
 const SEARCH_TIMEOUT_MS = Number(process.env.YTDLP_SEARCH_TIMEOUT_MS || 18000);
 const DOWNLOAD_TIMEOUT_MS = Number(process.env.YTDLP_DOWNLOAD_TIMEOUT_MS || 45000);
 const CLIENT_COOLDOWN_MS = Number(process.env.YTDLP_CLIENT_COOLDOWN_MS || 120000);
+
+// Запасной источник: если YouTube не отдал аудио, ищем тот же запрос в SoundCloud.
+// YTDLP_SOUNDCLOUD=0 выключает. Длинные миксы (> SC_MAX_DURATION_S) отсекаем.
+const SOUNDCLOUD_FALLBACK = process.env.YTDLP_SOUNDCLOUD !== '0';
+const SC_MAX_DURATION_S = Number(process.env.YTDLP_SC_MAX_DURATION_S || 900);
+const SC_MISS_TTL_MS = Number(process.env.YTDLP_SC_MISS_TTL_MS || 600000);
+const scMisses = new Map(); // название -> когда искали и не нашли
 
 const inFlight = new Map();
 const clientCooldownUntil = new Map();
@@ -213,6 +221,8 @@ export function classifyYtDlpError(text, code) {
 }
 
 function isClientCoolingDown(clientKey) {
+  // 'default' не кулдауним: он не привязан к конкретному клиенту YouTube и всегда доступен.
+  if (clientKey === 'default') return false;
   const until = clientCooldownUntil.get(clientKey) || 0;
   if (Date.now() < until) return true;
   if (until) clientCooldownUntil.delete(clientKey);
@@ -220,12 +230,21 @@ function isClientCoolingDown(clientKey) {
 }
 
 function markClientCooldown(clientKey, reason) {
-  if (!clientKey) return;
+  if (!clientKey || clientKey === 'default') return;
   clientCooldownUntil.set(clientKey, Date.now() + CLIENT_COOLDOWN_MS);
   console.warn(`[ytdlp] клиент "${clientKey}" на паузе ${Math.round(CLIENT_COOLDOWN_MS / 1000)}с (${reason})`);
 }
 
-function extraArgs() {
+// Cookies подмешиваем только когда они реально нужны (возрастные видео):
+// на обычных треках они чаще мешают (SABR для аккаунта, "page needs to be reloaded").
+function cookiesAvailable() {
+  return Boolean(
+    (process.env.YTDLP_COOKIES && fs.existsSync(process.env.YTDLP_COOKIES)) ||
+      process.env.YTDLP_BROWSER_COOKIES,
+  );
+}
+
+function extraArgs({ withCookies = false } = {}) {
   const args = [
     '--no-warnings',
     '--no-progress',
@@ -235,10 +254,12 @@ function extraArgs() {
   ];
   if (process.env.YTDLP_USER_AGENT) args.push(UA, process.env.YTDLP_USER_AGENT);
   if (process.env.YTDLP_PROXY) args.push('--proxy', process.env.YTDLP_PROXY);
-  if (process.env.YTDLP_COOKIES && fs.existsSync(process.env.YTDLP_COOKIES)) {
-    args.push('--cookies', process.env.YTDLP_COOKIES);
-  } else if (process.env.YTDLP_BROWSER_COOKIES) {
-    args.push('--cookies-from-browser', process.env.YTDLP_BROWSER_COOKIES);
+  if (withCookies) {
+    if (process.env.YTDLP_COOKIES && fs.existsSync(process.env.YTDLP_COOKIES)) {
+      args.push('--cookies', process.env.YTDLP_COOKIES);
+    } else if (process.env.YTDLP_BROWSER_COOKIES) {
+      args.push('--cookies-from-browser', process.env.YTDLP_BROWSER_COOKIES);
+    }
   }
   if (process.env.YTDLP_EXTRA_ARGS) {
     args.push(...process.env.YTDLP_EXTRA_ARGS.split(' ').filter(Boolean));
@@ -253,14 +274,15 @@ function extraArgs() {
 
 // Дочерний node для n-challenge иначе жрёт всю RAM контейнера и ловит SIGKILL (-9).
 function childEnv() {
-  const heap = process.env.YTDLP_NODE_MAX_OLD_SPACE_MB || '64';
+  const heap = process.env.YTDLP_NODE_MAX_OLD_SPACE_MB || '128';
   return {
     ...process.env,
     NODE_OPTIONS: `--max-old-space-size=${heap}`,
   };
 }
 
-const clientArgs = (client) => (client ? ['--extractor-args', `youtube:player_client=${client}`] : []);
+const clientArgs = (client) =>
+  client && client !== 'default' ? ['--extractor-args', `youtube:player_client=${client}`] : [];
 
 export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS } = {}) {
   const bin = await resolveYtDlp();
@@ -323,7 +345,7 @@ export function videoId(url) {
 }
 
 function candidateClients() {
-  const list = CLIENTS.length ? CLIENTS : ['tv_embedded', 'android_vr', 'web_safari'];
+  const list = CLIENTS.length ? CLIENTS : ['default', 'tv', 'mweb'];
   const active = list.filter((c) => !isClientCoolingDown(c));
   return active.length ? active : [list[0]];
 }
@@ -354,12 +376,12 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
     if (timedOut) {
       lastReason = `таймаут ${elapsed}с`;
       markClientCooldown(client, lastReason);
-      console.error(`[search "${query}" via ${client}] ${lastReason}`);
+      console.error(`[search "${query}" via ${client || 'default'}] ${lastReason}`);
       continue;
     }
     if (code !== 0) {
       lastReason = classifyYtDlpError(err, code);
-      console.error(`[search "${query}" via ${client}] ${short(err)} (${elapsed}с)`);
+      console.error(`[search "${query}" via ${client || 'default'}] ${short(err)} (${elapsed}с)`);
       if (/unable to resolve host|proxy|403|429|requested format is not available/i.test(err)) {
         markClientCooldown(client, `ошибка поиска (${code})`);
       }
@@ -448,6 +470,42 @@ function cleanupPartFiles(id) {
   }
 }
 
+// Ищем название в SoundCloud и кладём файл в кэш под YouTube-ID трека.
+async function soundcloudFallback(id, title) {
+  const key = String(title).trim().toLowerCase();
+  const missAt = scMisses.get(key) || 0;
+  if (Date.now() - missAt < SC_MISS_TTL_MS) return null; // недавно уже не нашли
+
+  const t0 = Date.now();
+  const { code, out, err, timedOut } = await run([
+    ...extraArgs(), // без cookies и без youtube-клиентов
+    '-f', 'bestaudio/best',
+    '--match-filter', `duration<=${SC_MAX_DURATION_S}`,
+    '--max-downloads', '1',
+    '--print', '%(title)s | %(uploader)s',
+    '--no-simulate',
+    '-o', path.join(CACHE_DIR, `${id}.%(ext)s`),
+    `scsearch3:${title}`,
+  ], { timeout: DOWNLOAD_TIMEOUT_MS });
+
+  const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+  const file = findCached(id);
+  // --max-downloads 1 завершается с кодом 101: это успех, смотрим на файл.
+  if (file && fs.existsSync(file) && fs.statSync(file).size > 0) {
+    cleanupPartFiles(id);
+    const found = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '?';
+    console.log(`[download ${id}] ok via soundcloud: "${found}" (${elapsed}с)`);
+    return file;
+  }
+
+  cleanupPartFiles(id);
+  scMisses.set(key, Date.now());
+  console.error(
+    `[download ${id} via soundcloud] ничего не вышло: ${timedOut ? 'таймаут' : short(err) || 'пусто'} || код ${code} (${elapsed}с)`,
+  );
+  return null;
+}
+
 export async function ensureTrackWithReason(track) {
   const id = track?.id;
   if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) {
@@ -469,48 +527,84 @@ export async function ensureTrackWithReason(track) {
     let sawTimeout = false;
     let relaxedFormat = false;
 
-    for (const client of candidateClients()) {
-      const t0 = Date.now();
-      const { code, err, timedOut } = await run([
-        ...extraArgs(),
-        ...clientArgs(client),
-        '-f', relaxedFormat ? 'bestaudio/best' : 'bestaudio[ext=webm]/bestaudio/best',
-        '-o', path.join(CACHE_DIR, '%(id)s.%(ext)s'),
-        `https://www.youtube.com/watch?v=${id}`,
-      ], { timeout: DOWNLOAD_TIMEOUT_MS });
+    // Проход 1: без cookies. Проход 2 (только если был возрастной фильтр): с cookies.
+    const passes = [false];
+    const runPass = async (withCookies) => {
+      for (const client of candidateClients()) {
+        const t0 = Date.now();
+        const { code, err, timedOut } = await run([
+          ...extraArgs({ withCookies }),
+          ...clientArgs(client),
+          '-f', relaxedFormat ? 'bestaudio/best' : 'bestaudio[ext=webm]/bestaudio/best',
+          '-o', path.join(CACHE_DIR, '%(id)s.%(ext)s'),
+          `https://www.youtube.com/watch?v=${id}`,
+        ], { timeout: DOWNLOAD_TIMEOUT_MS });
 
-      const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
-      const file = findCached(id);
+        const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+        const file = findCached(id);
+        const tag = `${client || 'default'}${withCookies ? '+cookies' : ''}`;
 
-      if (code === 0 && file && fs.existsSync(file) && fs.statSync(file).size > 0) {
+        if (code === 0 && file && fs.existsSync(file) && fs.statSync(file).size > 0) {
+          cleanupPartFiles(id);
+          console.log(`[download ${id}] ok via ${tag} (${elapsed}с)`);
+          if (track.title) {
+            try {
+              fs.writeFileSync(
+                path.join(CACHE_DIR, `${id}.json`),
+                JSON.stringify({ id, title: track.title }),
+                'utf8',
+              );
+            } catch {}
+          }
+          return { file, reason: null };
+        }
+
         cleanupPartFiles(id);
-        if (track.title) {
-          try {
-            fs.writeFileSync(
-              path.join(CACHE_DIR, `${id}.json`),
-              JSON.stringify({ id, title: track.title }),
-              'utf8',
-            );
-          } catch {}
+        if (timedOut) {
+          sawTimeout = true;
+          lastReason = `таймаут скачивания (${elapsed}с)`;
+          markClientCooldown(client, lastReason);
+        } else {
+          lastReason = classifyYtDlpError(err, code);
+          if (isAgeRestricted(err)) sawAgeBlock = true;
+          if (isBotCheck(err)) sawBotCheck = true;
+          if (/requested format|which is not available|format is not available/i.test(err)) {
+            relaxedFormat = true;
+          }
         }
-        return { file, reason: null };
-      }
 
-      cleanupPartFiles(id);
-      if (timedOut) {
-        sawTimeout = true;
-        lastReason = `таймаут скачивания (${elapsed}с)`;
-        markClientCooldown(client, lastReason);
-      } else {
-        lastReason = classifyYtDlpError(err, code);
-        if (isAgeRestricted(err)) sawAgeBlock = true;
-        if (isBotCheck(err)) sawBotCheck = true;
-        if (/requested format|which is not available|format is not available/i.test(err)) {
-          relaxedFormat = true;
-        }
+        console.error(`[download ${id} via ${tag}] ${short(err) || 'без вывода'} || код ${code} (${elapsed}с)`);
+        // Возрастной фильтр — проблема трека, а не клиента: нет смысла гонять остальных без cookies.
+        if (!withCookies && sawAgeBlock) break;
       }
+      return null;
+    };
 
-      console.error(`[download ${id} via ${client}] ${short(err) || 'без вывода'} || код ${code} (${elapsed}с)`);
+    for (const withCookies of passes) {
+      const ok = await runPass(withCookies);
+      if (ok) return ok;
+    }
+    if (sawAgeBlock && cookiesAvailable()) {
+      console.log(`[download ${id}] возрастной фильтр, повторяю с cookies`);
+      const ok = await runPass(true);
+      if (ok) return ok;
+    } else if (sawAgeBlock) {
+      console.error(`[download ${id}] возрастной фильтр, а cookies не заданы (YTDLP_COOKIES не найден)`);
+    }
+
+    if (SOUNDCLOUD_FALLBACK && track.title) {
+      console.log(`[download ${id}] YouTube не отдал аудио, пробую SoundCloud`);
+      const scFile = await soundcloudFallback(id, track.title);
+      if (scFile) {
+        try {
+          fs.writeFileSync(
+            path.join(CACHE_DIR, `${id}.json`),
+            JSON.stringify({ id, title: track.title, source: 'soundcloud' }),
+            'utf8',
+          );
+        } catch {}
+        return { file: scFile, reason: null };
+      }
     }
 
     const summary = sawBotCheck
