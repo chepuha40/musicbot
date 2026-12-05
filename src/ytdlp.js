@@ -78,14 +78,14 @@ function probeBinary(cmd, args = ['--version']) {
   });
 }
 
-async function downloadBinary(dest, url) {
+async function downloadBinary(dest, url, minBytes = 1_000_000) {
   try {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
   } catch {}
   const res = await fetch(url, { redirect: 'follow' });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length < 1_000_000) throw new Error(`подозрительно маленький файл (${buf.length} байт)`);
+  if (buf.length < minBytes) throw new Error(`подозрительно маленький файл (${buf.length} байт)`);
   fs.writeFileSync(dest, buf);
   if (process.platform !== 'win32') fs.chmodSync(dest, 0o755);
   return dest;
@@ -159,6 +159,70 @@ export function resolveYtDlp(force = false) {
 
 export async function ytDlpInfo() {
   return resolveYtDlp();
+}
+
+const qjsName = () => (process.platform === 'win32' ? 'qjs.exe' : 'qjs');
+
+function qjsReleaseAsset() {
+  if (process.platform === 'linux') {
+    if (process.arch === 'x64') return 'qjs-linux-x86_64';
+    if (process.arch === 'arm64') return 'qjs-linux-aarch64';
+  }
+  if (process.platform === 'win32' && process.arch === 'x64') return 'qjs-windows-x86_64.exe';
+  return null;
+}
+
+async function probeQjs(cmd) {
+  return (await probeBinary(cmd, ['--version'])) || (await probeBinary(cmd, ['-e', 'print("ok")']));
+}
+
+let jsRuntimePromise = null;
+
+// Для решения n-challenge в контейнере на 256 МБ Node.js (V8) падает с OOM на парсинге player.js.
+// QuickJS (qjs) весит ~1 МБ и ест ~20-40 МБ RAM, поэтому по умолчанию ищем/качаем его в bin/qjs.
+export function resolveJsRuntime(force = false) {
+  if (jsRuntimePromise && !force) return jsRuntimePromise;
+  jsRuntimePromise = (async () => {
+    const manual = process.env.YTDLP_JS_RUNTIMES;
+    if (manual) {
+      return manual === 'none'
+        ? { arg: null, label: 'выключен (YTDLP_JS_RUNTIMES=none)' }
+        : { arg: manual, label: `${manual} (YTDLP_JS_RUNTIMES)` };
+    }
+
+    const local = path.join(BUNDLED_DIR, qjsName());
+    if (fs.existsSync(local) && (await probeQjs(local))) {
+      return { arg: `quickjs:${local}`, label: `quickjs (bin/: ${local})` };
+    }
+
+    if (await probeQjs(qjsName())) {
+      return { arg: 'quickjs', label: 'quickjs (PATH)' };
+    }
+
+    const asset = qjsReleaseAsset();
+    if (process.env.YTDLP_DOWNLOAD !== '0' && asset) {
+      const url = `https://github.com/quickjs-ng/quickjs/releases/latest/download/${asset}`;
+      try {
+        console.log(`[ytdlp] скачиваю ${asset} в ${local}...`);
+        await downloadBinary(local, url, 200_000);
+        const ver = await probeQjs(local);
+        if (ver) {
+          console.log(`[ytdlp] скачал QuickJS (${ver}) в ${local}`);
+          return { arg: `quickjs:${local}`, label: `quickjs (скачан: ${local})` };
+        }
+      } catch (e) {
+        console.warn(`[ytdlp] не смог скачать QuickJS (${e?.message || e}), откатываюсь на node`);
+      }
+      try { fs.unlinkSync(local); } catch {}
+    }
+
+    return { arg: `node:${process.execPath}`, label: `node (${process.execPath})` };
+  })();
+  return jsRuntimePromise;
+}
+
+export async function jsRuntimeInfo() {
+  return resolveJsRuntime();
 }
 export const CACHE_DIR = path.resolve(process.env.CACHE_DIR || 'data/cache');
 // Диск на хостинге маленький: держим кэш в пределах CACHE_MAX_MB, длинные миксы не качаем.
@@ -294,16 +358,6 @@ function extraArgs({ withCookies = false } = {}) {
   if (process.env.YTDLP_EXTRA_ARGS) {
     args.push(...process.env.YTDLP_EXTRA_ARGS.split(' ').filter(Boolean));
   }
-  // JS-движок + скрипт решения n-challenge. Без --remote-components ejs:github yt-dlp с node
-  // часто отдаёт только storyboard-картинки (Only images are available for download).
-  const jsRuntimes = process.env.YTDLP_JS_RUNTIMES || `node:${process.execPath}`;
-  if (jsRuntimes !== 'none') {
-    args.push('--js-runtimes', jsRuntimes);
-    const remote = process.env.YTDLP_REMOTE_COMPONENTS || 'ejs:github';
-    if (remote !== 'none') args.push('--remote-components', remote);
-  } else if (process.env.YTDLP_REMOTE_COMPONENTS && process.env.YTDLP_REMOTE_COMPONENTS !== 'none') {
-    args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS);
-  }
   return args;
 }
 
@@ -324,10 +378,21 @@ export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS } = {}) {
   if (!bin.path) {
     return { code: -2, out: '', err: 'YTDLP_MISSING: yt-dlp не установлен на хосте', timedOut: false };
   }
+  const finalArgs = [...args];
+  if (!finalArgs.includes('--js-runtimes')) {
+    const js = await resolveJsRuntime();
+    if (js.arg) {
+      finalArgs.push('--js-runtimes', js.arg);
+      const remote = process.env.YTDLP_REMOTE_COMPONENTS || 'ejs:github';
+      if (remote !== 'none' && !finalArgs.includes('--remote-components')) {
+        finalArgs.push('--remote-components', remote);
+      }
+    }
+  }
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin.path, args, { windowsHide: true, env: childEnv() });
+      child = spawn(bin.path, finalArgs, { windowsHide: true, env: childEnv() });
     } catch (e) {
       resolve({ code: -1, out: '', err: String(e), timedOut: false });
       return;

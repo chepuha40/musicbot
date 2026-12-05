@@ -4,7 +4,7 @@ import os from 'node:os';
 import { Client, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, pruneCache, searchTrackDetailed, trackFromUrl, videoId, ytDlpInfo } from './ytdlp.js';
+import { cacheStats, jsRuntimeInfo, pruneCache, searchTrackDetailed, trackFromUrl, videoId, ytDlpInfo } from './ytdlp.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -196,6 +196,8 @@ client.once(Events.ClientReady, async (c) => {
       : 'yt-dlp: НЕ НАЙДЕН, поиск и скачивание не будут работать',
   );
   if (!bin.path) console.error('Поставь yt-dlp на хост или задай YTDLP_PATH в окружении.');
+  const js = await jsRuntimeInfo();
+  console.log(`JS-рантайм: ${js.label}`);
 
   const limitMb = memLimitMb();
   const heapArg = [...process.execArgv, String(process.env.NODE_OPTIONS || '')]
