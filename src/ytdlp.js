@@ -373,13 +373,13 @@ function childEnv() {
 const clientArgs = (client) =>
   client && client !== 'default' ? ['--extractor-args', `youtube:player_client=${client}`] : [];
 
-export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS } = {}) {
+export async function run(args, { timeout = DOWNLOAD_TIMEOUT_MS, needJs = true } = {}) {
   const bin = await resolveYtDlp();
   if (!bin.path) {
     return { code: -2, out: '', err: 'YTDLP_MISSING: yt-dlp не установлен на хосте', timedOut: false };
   }
   const finalArgs = [...args];
-  if (!finalArgs.includes('--js-runtimes')) {
+  if (needJs && !finalArgs.includes('--js-runtimes')) {
     const js = await resolveJsRuntime();
     if (js.arg) {
       finalArgs.push('--js-runtimes', js.arg);
@@ -469,7 +469,7 @@ export async function searchCandidates(query, { limit = 3 } = {}) {
       '--flat-playlist',
       '--print', '%(id)s\t%(title)s',
       `ytsearch${limit}:${query}`,
-    ], { timeout: SEARCH_TIMEOUT_MS });
+    ], { timeout: SEARCH_TIMEOUT_MS, needJs: false });
 
     const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
 
@@ -536,7 +536,7 @@ export async function trackFromUrl(url) {
       '--skip-download',
       '--print', '%(id)s\t%(title)s\t%(duration)s',
       url,
-    ], { timeout: SEARCH_TIMEOUT_MS });
+    ], { timeout: SEARCH_TIMEOUT_MS, needJs: false });
 
     if (timedOut) {
       markClientCooldown(client, 'таймаут trackFromUrl');
@@ -628,7 +628,8 @@ async function soundcloudFallback(id, title) {
   const t0 = Date.now();
   const { code, out, err, timedOut } = await run([
     ...extraArgs(), // без cookies и без youtube-клиентов
-    '-f', 'bestaudio/best',
+    '-f', 'bestaudio[protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestaudio/best',
+    '--concurrent-fragments', '4',
     '--match-filter', `duration<=${SC_MAX_DURATION_S}`,
     '--max-downloads', '1',
     '--print', '%(title)s | %(uploader)s',
@@ -636,7 +637,7 @@ async function soundcloudFallback(id, title) {
     '--max-filesize', `${MAX_FILE_MB}M`,
     '-o', path.join(CACHE_DIR, `${id}.%(ext)s`),
     `scsearch3:${title}`,
-  ], { timeout: DOWNLOAD_TIMEOUT_MS });
+  ], { timeout: DOWNLOAD_TIMEOUT_MS, needJs: false });
 
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   const file = findCached(id);
@@ -669,7 +670,13 @@ export async function ensureTrackWithReason(track) {
   const cached = findCached(id);
   if (cached && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
     touch(cached);
-    return { file: cached, reason: null };
+    let title = track.title || '';
+    if (!title) {
+      try {
+        title = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, `${id}.json`), 'utf8')).title || '';
+      } catch {}
+    }
+    return { file: cached, reason: null, title };
   }
 
   if (inFlight.has(id)) return inFlight.get(id);
@@ -689,14 +696,17 @@ export async function ensureTrackWithReason(track) {
     const runPass = async (withCookies) => {
       for (const client of withCookies ? cookieClients() : candidateClients()) {
         const t0 = Date.now();
-        const { code, out, err, timedOut } = await run([
+        const dlArgs = [
           ...extraArgs({ withCookies }),
           ...clientArgs(client),
           '-f', relaxedFormat ? 'bestaudio/best' : 'bestaudio[ext=webm]/bestaudio/best',
+          '--concurrent-fragments', '4',
           '--max-filesize', `${MAX_FILE_MB}M`,
           '-o', path.join(CACHE_DIR, '%(id)s.%(ext)s'),
-          `https://www.youtube.com/watch?v=${id}`,
-        ], { timeout: DOWNLOAD_TIMEOUT_MS });
+        ];
+        if (!track.title) dlArgs.push('--print', '%(title)s', '--no-simulate');
+        dlArgs.push(`https://www.youtube.com/watch?v=${id}`);
+        const { code, out, err, timedOut } = await run(dlArgs, { timeout: DOWNLOAD_TIMEOUT_MS });
 
         const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
         const file = findCached(id);
@@ -704,6 +714,10 @@ export async function ensureTrackWithReason(track) {
 
         if (code === 0 && file && fs.existsSync(file) && fs.statSync(file).size > 0) {
           cleanupPartFiles(id);
+          if (!track.title) {
+            const printed = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+            if (printed) track.title = printed;
+          }
           console.log(`[download ${id}] ok via ${tag} (${elapsed}с)`);
           pruneCache({ keepId: id });
           if (track.title) {
@@ -715,7 +729,7 @@ export async function ensureTrackWithReason(track) {
               );
             } catch {}
           }
-          return { file, reason: null };
+          return { file, reason: null, title: track.title || '' };
         }
 
         cleanupPartFiles(id);

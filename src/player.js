@@ -34,12 +34,13 @@ function spawnOpus(file) {
     [
       '-hide_banner', '-loglevel', 'error', '-nostdin',
       '-threads', '1',
+      '-probesize', '32k', '-analyzeduration', '0',
       '-i', file,
       '-vn', '-sn', '-dn',
       '-af', `volume=${VOLUME}`,
       '-ac', '2', '-ar', '48000',
       '-c:a', 'libopus', '-b:a', OPUS_BITRATE,
-      '-compression_level', '5',
+      '-compression_level', '3',
       '-application', 'audio',
       '-f', 'ogg', 'pipe:1',
     ],
@@ -189,6 +190,7 @@ export class MusicManager {
         loop: false,
         skipRequested: false,
         idleTimer: null,
+        prefetchTimer: null,
         ffmpeg: null,
       };
       player.on('error', (e) => {
@@ -297,6 +299,7 @@ export class MusicManager {
       const res = await ensureTrackWithReason({ id: initialId, title: track.title });
       if (res.file) {
         track.id = initialId;
+        if (!track.title && res.title) track.title = res.title;
         if (track.title) setCachedId(track.title, initialId);
         return { file: res.file, reason: null };
       }
@@ -401,12 +404,14 @@ export class MusicManager {
       }
 
       s.player.play(resource);
+      this.schedulePrefetch(s);
       await this.say(
         s,
         `▶ Сейчас играет: **${track.title || track.id}** | В очереди осталось: **${s.queue.length}**`,
       );
 
       await waitForTrackFinish(s.player, s);
+      this.clearPrefetch(s);
       killProc(s);
       s.current = null;
     }
@@ -434,9 +439,31 @@ export class MusicManager {
     return true;
   }
 
+  clearPrefetch(s) {
+    if (s.prefetchTimer) {
+      clearTimeout(s.prefetchTimer);
+      s.prefetchTimer = null;
+    }
+  }
+
+  schedulePrefetch(s) {
+    this.clearPrefetch(s);
+    const next = s.queue[0];
+    if (!next) return;
+    const id = next.id || getCachedId(next.title);
+    if (!id) return;
+    s.prefetchTimer = setTimeout(() => {
+      s.prefetchTimer = null;
+      if (!s.connection || !s.current || s.queue[0] !== next) return;
+      ensureTrackWithReason({ id, title: next.title }).catch(() => {});
+    }, 2000);
+    s.prefetchTimer.unref?.();
+  }
+
   stop(guildId) {
     const s = this.states.get(guildId);
     if (!s) return false;
+    this.clearPrefetch(s);
     s.queue.length = 0;
     s.seenKeys.clear();
     s.current = null;

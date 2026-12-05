@@ -4,7 +4,7 @@ import os from 'node:os';
 import { Client, Events, GatewayIntentBits, Options, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { MusicManager } from './player.js';
 import { collectPlaylist, loadPlaylists } from './history.js';
-import { cacheStats, jsRuntimeInfo, pruneCache, searchTrackDetailed, trackFromUrl, videoId, ytDlpInfo } from './ytdlp.js';
+import { cacheStats, jsRuntimeInfo, pruneCache, searchTrackDetailed, videoId, ytDlpInfo } from './ytdlp.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
 if (!TOKEN) {
@@ -129,9 +129,9 @@ async function playFlow({ guild, member, channel, query, respond }) {
     const q = query || ALIAS;
     let found = null;
     let failReason = null;
-    if (videoId(q)) {
-      found = await trackFromUrl(q);
-      if (!found) failReason = 'YouTube не отдал это видео';
+    const directId = videoId(q);
+    if (directId) {
+      found = { id: directId, title: '' };
     } else {
       const res = await searchTrackDetailed(q);
       found = res.track;
